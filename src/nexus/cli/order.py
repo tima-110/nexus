@@ -12,7 +12,12 @@ from nexus.broker import AlpacaBroker
 from nexus.cli import json_output
 from nexus.config import get_audit_path, load_config
 from nexus.db import get_connection, init_db
-from nexus.guards import check_buy_guard, check_option_sell_guard, check_sell_guard
+from nexus.guards import (
+    check_broker_open_orders_for_add,
+    check_buy_guard,
+    check_option_sell_guard,
+    check_sell_guard,
+)
 from nexus.ledger import (
     create_reservation,
     process_cancel,
@@ -204,6 +209,7 @@ def order_buy(
     take_profit: float | None = typer.Option(None, "--take-profit", help="Take-profit limit price"),
     stop_loss: float | None = typer.Option(None, "--stop-loss", help="Stop-loss trigger price"),
     short: bool = typer.Option(False, "--short/--no-short", help="Close an existing short position (buy-to-cover)"),
+    allow_add: bool = typer.Option(False, "--allow-add/--no-allow-add", help="Allow adding shares to an existing long position (enforces no open or unreconciled orders)"),
     client_order_id: str | None = typer.Option(None, "--client-order-id", help="Optional deterministic idempotency key"),
     actor: str = typer.Option("cli:manual", "--actor"),
 ) -> None:
@@ -224,6 +230,10 @@ def order_buy(
     sync_outstanding_orders(conn, strategy_id, broker)
 
     if short:
+        if allow_add:
+            json_output({"error": "Buy blocked: --allow-add cannot be combined with --short"})
+            typer.echo("Buy blocked: --allow-add cannot be combined with --short", err=True)
+            raise typer.Exit(1)
         # Buy-to-cover an existing short position (mirrors sell --no-short)
         estimated_cost = 0.0
         ok, reason = check_buy_guard(conn, strategy_id, symbol, 0.0, short=True, qty=qty)
@@ -233,7 +243,7 @@ def order_buy(
             raise typer.Exit(1)
         reserved_amt = float(qty)
     else:
-        # Open a new long position
+        # Open or add to a long position
         if order_type == "limit" and limit_price is not None:
             estimated_cost = limit_price * qty
         elif order_type in ("stop", "stop_limit") and stop_price is not None:
@@ -249,11 +259,19 @@ def order_buy(
             estimated_cost = last_price * qty * (1 + slippage)
 
         # Buy guard
-        ok, reason = check_buy_guard(conn, strategy_id, symbol, estimated_cost, short=False, qty=qty)
+        ok, reason = check_buy_guard(
+            conn, strategy_id, symbol, estimated_cost, short=False, qty=qty, allow_add=allow_add
+        )
         if not ok:
             json_output({"error": f"Buy blocked: {reason}"})
             typer.echo(f"Buy blocked: {reason}", err=True)
             raise typer.Exit(1)
+        if allow_add:
+            ok, reason = check_broker_open_orders_for_add(conn, strategy_id, symbol, broker)
+            if not ok:
+                json_output({"error": f"Buy blocked: {reason}"})
+                typer.echo(f"Buy blocked: {reason}", err=True)
+                raise typer.Exit(1)
         reserved_amt = estimated_cost
 
     resolved_cid = _resolve_client_order_id(conn, strategy, symbol, client_order_id)
@@ -327,6 +345,7 @@ def order_buy(
         "event": "order_submitted",
         "side": "buy",
         "short": short,
+        "allow_add": allow_add,
         "strategy": strategy,
         "symbol": symbol,
         "qty": qty,

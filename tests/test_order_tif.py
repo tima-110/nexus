@@ -282,3 +282,158 @@ class TestOptionCloseAndIdempotency:
         second_data = json.loads(second.output.splitlines()[0])
         assert "Duplicate client_order_id" in second_data["error"]
         assert mock_subprocess.call_count == 1
+
+
+class TestOrderBuyAllowAdd:
+    @patch("nexus.cli.order.sync_outstanding_orders")
+    @patch("nexus.cli.order.get_connection")
+    @patch("subprocess.run")
+    def test_buy_without_allow_add_still_blocks_existing_position(
+        self, mock_subprocess, mock_conn, mock_sync
+    ):
+        conn = _setup_conn_with_position(symbol="BIL", qty=6)
+        mock_conn.return_value = conn
+        mock_sync.return_value = None
+        mock_subprocess.return_value = MagicMock(
+            returncode=0,
+            stdout=json.dumps({"price": "91.64"}),
+            stderr="",
+        )
+
+        result = runner.invoke(
+            app,
+            ["--json", "order", "buy", "BIL", "10", "--strategy", "test_strat"],
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output.splitlines()[0])
+        assert "already holding position in BIL" in data["error"]
+
+    @patch("nexus.cli.order.sync_outstanding_orders")
+    @patch("nexus.cli.order.get_connection")
+    @patch("subprocess.run")
+    def test_buy_with_allow_add_succeeds_when_no_open_broker_orders(
+        self, mock_subprocess, mock_conn, mock_sync
+    ):
+        conn = _setup_conn_with_position(symbol="BIL", qty=6)
+        mock_conn.return_value = conn
+        mock_sync.return_value = None
+        mock_subprocess.side_effect = [
+            # 1. broker.get_last_price("BIL")
+            MagicMock(returncode=0, stdout=json.dumps({"price": "91.64"}), stderr=""),
+            # 2. broker.list_orders("open")
+            MagicMock(returncode=0, stdout=json.dumps([]), stderr=""),
+            # 3. broker.submit_order(...)
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps(_broker_order_response(symbol="BIL", side="buy", qty=10)),
+                stderr="",
+            ),
+        ]
+
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "order",
+                "buy",
+                "BIL",
+                "10",
+                "--strategy",
+                "test_strat",
+                "--allow-add",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        data = json.loads(result.output)
+        assert data["status"] == "ok"
+
+    @patch("nexus.cli.order.sync_outstanding_orders")
+    @patch("nexus.cli.order.get_connection")
+    @patch("subprocess.run")
+    def test_buy_with_allow_add_blocks_open_broker_order_on_symbol(
+        self, mock_subprocess, mock_conn, mock_sync
+    ):
+        conn = _setup_conn_with_position(symbol="BIL", qty=6)
+        mock_conn.return_value = conn
+        mock_sync.return_value = None
+        mock_subprocess.side_effect = [
+            MagicMock(returncode=0, stdout=json.dumps({"price": "91.64"}), stderr=""),
+            MagicMock(
+                returncode=0,
+                stdout=json.dumps([_broker_order_response(symbol="BIL", side="buy", qty=10)]),
+                stderr="",
+            ),
+        ]
+
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "order",
+                "buy",
+                "BIL",
+                "10",
+                "--strategy",
+                "test_strat",
+                "--allow-add",
+            ],
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output.splitlines()[0])
+        assert "open broker buy order" in data["error"]
+
+    @patch("nexus.cli.order.sync_outstanding_orders")
+    @patch("nexus.cli.order.get_connection")
+    @patch("subprocess.run")
+    def test_buy_with_allow_add_blocks_when_broker_open_check_fails(
+        self, mock_subprocess, mock_conn, mock_sync
+    ):
+        conn = _setup_conn_with_position(symbol="BIL", qty=6)
+        mock_conn.return_value = conn
+        mock_sync.return_value = None
+        mock_subprocess.side_effect = [
+            MagicMock(returncode=0, stdout=json.dumps({"price": "91.64"}), stderr=""),
+            MagicMock(returncode=1, stdout="", stderr="broker timeout"),
+        ]
+
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "order",
+                "buy",
+                "BIL",
+                "10",
+                "--strategy",
+                "test_strat",
+                "--allow-add",
+            ],
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output.splitlines()[0])
+        assert "cannot verify open broker orders" in data["error"]
+
+    @patch("nexus.cli.order.sync_outstanding_orders")
+    @patch("nexus.cli.order.get_connection")
+    def test_buy_with_allow_add_and_short_is_rejected(self, mock_conn, mock_sync):
+        conn = _setup_conn_with_position(symbol="BIL", qty=-6)
+        mock_conn.return_value = conn
+        mock_sync.return_value = None
+
+        result = runner.invoke(
+            app,
+            [
+                "--json",
+                "order",
+                "buy",
+                "BIL",
+                "6",
+                "--strategy",
+                "test_strat",
+                "--short",
+                "--allow-add",
+            ],
+        )
+        assert result.exit_code == 1
+        data = json.loads(result.output.splitlines()[0])
+        assert "--allow-add" in data["error"]

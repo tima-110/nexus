@@ -182,3 +182,66 @@ class TestInflightDuplicateOrderGuards:
         ok, reason = check_buy_guard(conn, sample_strategy, "AAPL", 100.0)
         assert ok is True
         assert reason == ""
+
+
+class TestAllowAddBuyGuard:
+    def _insert_reconciled_fill(self, conn, strategy_id, symbol="BIL", side="buy"):
+        order_id = _insert_order(conn, strategy_id, symbol=symbol, side=side, status="filled")
+        now = datetime.now(UTC).isoformat()
+        conn.execute(
+            "INSERT INTO transactions (strategy_id, order_id, type, amount, created_at) "
+            "VALUES (?, ?, ?, ?, ?)",
+            (strategy_id, order_id, "fill_buy" if side == "buy" else "fill_sell", -500.0, now),
+        )
+        conn.commit()
+        return order_id
+
+    def test_allow_add_passes_on_existing_long_when_reconciled(self, conn, sample_strategy):
+        _insert_position(conn, sample_strategy, "BIL", qty=6)
+        self._insert_reconciled_fill(conn, sample_strategy, "BIL", "buy")
+        ok, reason = check_buy_guard(conn, sample_strategy, "BIL", 5000.0, allow_add=True)
+        assert ok is True
+        assert reason == ""
+
+    def test_allow_add_blocks_short_position(self, conn, sample_strategy):
+        _insert_position(conn, sample_strategy, "BIL", qty=-6)
+        ok, reason = check_buy_guard(conn, sample_strategy, "BIL", 100.0, allow_add=True)
+        assert ok is False
+        assert "short position" in reason.lower()
+
+    def test_allow_add_blocks_when_open_sell_order_exists(self, conn, sample_strategy):
+        _insert_position(conn, sample_strategy, "BIL", qty=6)
+        _insert_order(conn, sample_strategy, symbol="BIL", side="sell", status="submitted")
+        ok, reason = check_buy_guard(conn, sample_strategy, "BIL", 100.0, allow_add=True)
+        assert ok is False
+        assert "already open" in reason.lower()
+
+    def test_allow_add_blocks_when_open_buy_order_exists(self, conn, sample_strategy):
+        _insert_position(conn, sample_strategy, "BIL", qty=6)
+        _insert_order(conn, sample_strategy, symbol="BIL", side="buy", status="pending")
+        ok, reason = check_buy_guard(conn, sample_strategy, "BIL", 100.0, allow_add=True)
+        assert ok is False
+        assert "already open" in reason.lower()
+
+    def test_allow_add_blocks_unreconciled_fill_missing_transaction(self, conn, sample_strategy):
+        _insert_position(conn, sample_strategy, "BIL", qty=6)
+        _insert_order(conn, sample_strategy, symbol="BIL", side="buy", status="filled")
+        ok, reason = check_buy_guard(conn, sample_strategy, "BIL", 100.0, allow_add=True)
+        assert ok is False
+        assert "not yet reconciled" in reason.lower()
+
+    def test_allow_add_blocks_unreconciled_fill_with_stale_reservation(self, conn, sample_strategy):
+        _insert_position(conn, sample_strategy, "BIL", qty=6)
+        order_id = self._insert_reconciled_fill(conn, sample_strategy, "BIL", "buy")
+        _insert_reservation(conn, sample_strategy, order_id, 500.0)
+        ok, reason = check_buy_guard(conn, sample_strategy, "BIL", 100.0, allow_add=True)
+        assert ok is False
+        assert "not yet reconciled" in reason.lower()
+
+    def test_allow_add_rejects_short_flag_and_options(self, conn, sample_strategy):
+        ok, reason = check_buy_guard(conn, sample_strategy, "BIL", 100.0, short=True, allow_add=True)
+        assert ok is False
+        assert "--allow-add" in reason
+        ok2, reason2 = check_buy_guard(conn, sample_strategy, "AAPL261218C00200000", 100.0, allow_add=True)
+        assert ok2 is False
+        assert "--allow-add" in reason2
