@@ -469,6 +469,149 @@ def process_option_fill(
     conn.commit()
 
 
+# (option side, right) -> side of the resulting equity trade at the strike
+_LIFECYCLE_EQUITY_SIDE = {
+    ("short", "put"): OrderSide.buy,    # assigned: must buy shares
+    ("short", "call"): OrderSide.sell,  # assigned: must deliver shares
+    ("long", "put"): OrderSide.sell,    # exercised: sell shares
+    ("long", "call"): OrderSide.buy,    # exercised: buy shares
+}
+
+
+def process_option_lifecycle_event(
+    conn: sqlite3.Connection,
+    activity_id: str,
+    activity_type: str,
+    option_position_id: int,
+    qty: int,
+    actor: str = "system:reconciler",
+) -> dict:
+    """Apply a broker option expiry / assignment / exercise to the ledger.
+
+    activity_type:
+        OPEXP - contract expired worthless (short or long); no equity leg.
+        OPASN - short leg assigned; equity leg at the strike.
+        OPEXC - long leg exercised; equity leg at the strike.
+
+    Premium was already booked when the option was opened, so the option
+    transaction itself is zero-amount (audit trail only). Any equity leg is
+    booked as a debit/credit of strike * 100 * qty and updates `positions`.
+    Short-leg collateral (the reservation keyed to the opening order) is
+    released. Idempotent on `activity_id`. Commits on success; raises
+    ValueError (nothing committed by this function) on inconsistent state.
+
+    Returns a summary dict describing what was applied.
+    """
+    if activity_type not in ("OPEXP", "OPASN", "OPEXC"):
+        raise ValueError(f"unsupported option activity type {activity_type!r}")
+
+    if conn.execute(
+        "SELECT 1 FROM option_lifecycle_events WHERE activity_id = ?", (activity_id,)
+    ).fetchone():
+        return {"activity_id": activity_id, "status": "already_processed"}
+
+    pos = conn.execute(
+        "SELECT id, strategy_id, symbol, underlying, option_right, side, qty, strike, "
+        "origin_order_id FROM option_positions WHERE id = ?",
+        (option_position_id,),
+    ).fetchone()
+    if pos is None:
+        raise ValueError(f"option position {option_position_id} not found")
+
+    side = pos["side"]
+    right = pos["option_right"]
+    if activity_type == "OPASN" and side != "short":
+        raise ValueError(f"assignment reported for non-short position {pos['symbol']}")
+    if activity_type == "OPEXC" and side != "long":
+        raise ValueError(f"exercise reported for non-long position {pos['symbol']}")
+
+    strategy_id = pos["strategy_id"]
+    old_qty = pos["qty"]
+    applied_qty = min(qty, old_qty)
+    if applied_qty <= 0:
+        raise ValueError(f"nothing to apply for {pos['symbol']} (qty={qty})")
+    new_qty = old_qty - applied_qty
+    now = _now()
+
+    # Equity leg first so a failure leaves nothing partially applied.
+    shares = applied_qty * _CONTRACT_MULTIPLIER
+    strike = float(pos["strike"])
+    equity_side = None
+    if activity_type != "OPEXP":
+        equity_side = _LIFECYCLE_EQUITY_SIDE[(side, right)]
+        if equity_side == OrderSide.sell:
+            held = conn.execute(
+                "SELECT qty FROM positions WHERE strategy_id = ? AND symbol = ?",
+                (strategy_id, pos["underlying"]),
+            ).fetchone()
+            if held is None or held["qty"] < shares:
+                raise ValueError(
+                    f"cannot deliver {shares} {pos['underlying']} for {pos['symbol']}: "
+                    f"ledger holds {held['qty'] if held else 0}"
+                )
+            if side == "short":
+                release_shares(conn, strategy_id, pos["underlying"], shares)
+
+    # Option position + collateral
+    if new_qty <= 0:
+        conn.execute("DELETE FROM option_positions WHERE id = ?", (pos["id"],))
+    else:
+        conn.execute(
+            "UPDATE option_positions SET qty = ?, updated_at = ? WHERE id = ?",
+            (new_qty, now, pos["id"]),
+        )
+    if side == "short" and pos["origin_order_id"] is not None:
+        if new_qty <= 0:
+            conn.execute(
+                "DELETE FROM reservations WHERE order_id = ?", (pos["origin_order_id"],)
+            )
+        else:
+            conn.execute(
+                "UPDATE reservations SET amount = amount * ? / ? WHERE order_id = ?",
+                (new_qty, old_qty, pos["origin_order_id"]),
+            )
+
+    label = {"OPEXP": "expire", "OPASN": "assign", "OPEXC": "exercise"}[activity_type]
+    record_transaction(
+        conn, strategy_id, pos["origin_order_id"], f"{label}_{side}_{right}", 0.0, actor,
+        note=f"{activity_type} {pos['symbol']} x{applied_qty} (activity {activity_id})",
+    )
+
+    equity_amount = 0.0
+    if equity_side is not None:
+        update_position_on_fill(
+            conn, strategy_id, pos["underlying"], equity_side, shares, strike
+        )
+        equity_amount = shares * strike if equity_side == OrderSide.sell else -shares * strike
+        record_transaction(
+            conn, strategy_id, pos["origin_order_id"],
+            f"{label}_{equity_side.value}_shares", equity_amount, actor,
+            note=f"{equity_side.value} {shares} {pos['underlying']} @ {strike:.2f} "
+                 f"via {pos['symbol']} (activity {activity_id})",
+        )
+
+    conn.execute(
+        "INSERT INTO option_lifecycle_events "
+        "(activity_id, strategy_id, activity_type, symbol, qty, processed_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (activity_id, strategy_id, activity_type, pos["symbol"], applied_qty, now),
+    )
+    conn.commit()
+    return {
+        "activity_id": activity_id,
+        "status": "applied",
+        "activity_type": activity_type,
+        "strategy_id": strategy_id,
+        "symbol": pos["symbol"],
+        "underlying": pos["underlying"],
+        "qty": applied_qty,
+        "equity_side": equity_side.value if equity_side else None,
+        "shares": shares if equity_side else 0,
+        "strike": strike,
+        "cash_effect": equity_amount,
+    }
+
+
 def process_cancel_pending(conn: sqlite3.Connection, order_id: int) -> None:
     """Mark an order as cancel_pending and bump cancel_attempts.
 

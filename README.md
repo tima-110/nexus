@@ -54,7 +54,7 @@ Nexus sits between strategies and the Alpaca API, enforcing isolation and provid
 |---------|-------------|
 | Reservation model | Buy orders reserve cash; sell orders reserve shares. Prevents double-spending across concurrent strategies. |
 | Eager sync | Every CLI command syncs outstanding orders for the calling strategy before proceeding, ensuring fresh state at decision time. |
-| Background reconciler | Cron-scheduled sweep catches missed fills and corrects drift. |
+| Background reconciler | Cron-scheduled sweep catches missed fills, applies option expiry/assignment/exercise from the broker activity feed, and corrects drift. |
 | Storage | SQLite WAL (`~/.local/share/nexus/nexus.db`) for operational data; JSONL (`~/.local/share/nexus/audit.jsonl`) for append-only audit trail. |
 | Broker adapter | Shells out to the `alpaca` CLI subprocess rather than using the SDK directly. Proven stable; swappable later. |
 
@@ -165,7 +165,7 @@ src/nexus/
   guards.py     # Pre-order validation (equity + option sell/buy guards)
   ledger.py     # Reservations, fills, cancellations, balance mutations
   sync.py       # Eager per-command order sync against the broker
-  reconciler.py # Background sweep: drift, orphans, ghosts, bypass orders
+  reconciler.py # Background sweep: drift, orphans, ghosts, bypass orders, option expiry/assignment
   occ.py        # OCC option symbol parsing
   dashboard.py  # Self-contained HTML status page (collect + render split)
   git_publish.py # Best-effort git commit/push for the dashboard artifact

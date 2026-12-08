@@ -7,7 +7,13 @@ import subprocess
 from decimal import Decimal
 from pathlib import Path
 
-from nexus.broker.types import BrokerAccount, BrokerOrder, BrokerPosition, BrokerOptionPosition
+from nexus.broker.types import (
+    BrokerAccount,
+    BrokerOptionActivity,
+    BrokerOptionPosition,
+    BrokerOrder,
+    BrokerPosition,
+)
 from nexus.occ import parse_occ_symbol
 
 # Env vars that cause the alpaca CLI to ignore `--profile <name>`.
@@ -215,6 +221,36 @@ class AlpacaBroker:
                 )
             )
         return options
+
+    def list_option_activities(self, after: str) -> list[BrokerOptionActivity]:
+        """Option expiry / assignment / exercise events since `after` (YYYY-MM-DD).
+
+        These are account activities, not orders, so they never appear in
+        order lists. Oldest first.
+        """
+        data = self._run(
+            "account", "activity", "list",
+            "--activity-types", "OPEXP,OPASN,OPEXC",
+            "--after", after,
+            "--direction", "asc",
+            "--page-size", "100",
+        )
+        activities = []
+        for item in data:
+            symbol = item.get("symbol") or ""
+            if not symbol or not item.get("id"):
+                continue
+            activities.append(
+                BrokerOptionActivity(
+                    activity_id=item["id"],
+                    activity_type=item["activity_type"],
+                    symbol=symbol,
+                    qty=abs(int(float(item.get("qty") or 0))),
+                    date=item.get("date") or "",
+                    created_at=item.get("created_at") or item.get("date") or "",
+                )
+            )
+        return activities
 
     def get_last_price(self, symbol: str) -> Decimal:
         data = self._run("data", "latest-trade", "--symbol", symbol)

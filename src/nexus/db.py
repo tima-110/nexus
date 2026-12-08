@@ -118,6 +118,15 @@ def init_db(conn: sqlite3.Connection) -> None:
             updated_at          TEXT,
             UNIQUE (strategy_id, symbol)
         );
+
+        CREATE TABLE IF NOT EXISTS option_lifecycle_events (
+            activity_id         TEXT    PRIMARY KEY,
+            strategy_id         INTEGER NOT NULL REFERENCES strategies(id),
+            activity_type       TEXT    NOT NULL,
+            symbol              TEXT    NOT NULL,
+            qty                 INTEGER NOT NULL,
+            processed_at        TEXT
+        );
         """
     )
     conn.commit()

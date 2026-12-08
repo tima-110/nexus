@@ -212,3 +212,25 @@ def test_run_includes_user_local_bin_in_path_for_cron(monkeypatch, tmp_path):
 
     assert captured_cmd[0] == str(fake_alpaca)
     assert str(local_bin) in captured_env["PATH"].split(":")
+
+
+class TestListOptionActivities:
+    def test_parses_option_activities_and_builds_command(self):
+        data = [
+            {"activity_type": "OPEXP", "id": "20261204000000000::a", "symbol": "CMCSA261204P00024000",
+             "qty": "-1", "date": "2026-12-04", "created_at": "2026-12-05T02:04:00.882458Z",
+             "net_amount": "0"},
+            {"activity_type": "OPASN", "id": "20261204000000000::b", "symbol": "WFC261204P00086000",
+             "qty": "1", "date": "2026-12-04", "created_at": "2026-12-05T02:00:56.506616Z"},
+            {"activity_type": "OPEXP", "id": "", "symbol": "SKIP", "qty": "1"},
+        ]
+        with patch("subprocess.run", return_value=_make_run_result(data)) as run:
+            acts = AlpacaBroker("champion").list_option_activities("2026-11-20")
+
+        cmd = run.call_args[0][0]
+        assert "OPEXP,OPASN,OPEXC" in cmd and "2026-11-20" in cmd and cmd[-2:] == ["--profile", "champion"]
+        assert [(a.activity_type, a.symbol, a.qty) for a in acts] == [
+            ("OPEXP", "CMCSA261204P00024000", 1),
+            ("OPASN", "WFC261204P00086000", 1),
+        ]
+        assert acts[1].created_at == "2026-12-05T02:00:56.506616Z"

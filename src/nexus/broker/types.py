@@ -48,3 +48,19 @@ class BrokerOptionPosition:
     strike: Decimal
     expiry: str
     option_right: str   # "call" | "put"
+
+
+@dataclass
+class BrokerOptionActivity:
+    """Non-order option lifecycle event reported by the broker's activity feed.
+
+    activity_type: "OPEXP" (expiry), "OPASN" (assignment of a short leg),
+    "OPEXC" (exercise of a long leg).
+    """
+
+    activity_id: str
+    activity_type: str
+    symbol: str         # OCC contract symbol
+    qty: int            # contracts (absolute value)
+    date: str           # YYYY-MM-DD
+    created_at: str     # ISO timestamp

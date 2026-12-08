@@ -81,6 +81,7 @@ def reconcile(
         "ghosts_detected": result.ghosts_detected,
         "ghosts_resolved": result.ghosts_resolved,
         "cancel_failed_count": result.cancel_failed_count,
+        "option_events": result.option_events,
         "errors": result.errors,
         "dry_run": dry_run,
     }):
@@ -108,6 +109,15 @@ def reconcile(
                 f"strategy={g['strategy']} local={g['local_status']} "
                 f"broker_open={g['broker_open']} action={action}"
             )
+
+    if result.option_events:
+        label = "Option events to apply" if dry_run else "Option events applied"
+        typer.echo(f"\n{label} ({len(result.option_events)}):")
+        for ev in result.option_events:
+            extra = ""
+            if ev.get("equity_side"):
+                extra = f" -> {ev['equity_side']} {ev['shares']} {ev['underlying']} @ {ev['strike']:.2f}"
+            typer.echo(f"  {ev['activity_type']} {ev['symbol']} x{ev['qty']}{extra}")
 
     if result.bypass_orders:
         typer.echo(f"\nBypass orders detected ({len(result.bypass_orders)}):")

@@ -4,13 +4,20 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from nexus.audit import log_event
 from nexus.broker import AlpacaBroker
 from nexus.config import NexusConfig, get_audit_path
-from nexus.ledger import process_cancel, process_cancel_failed, process_cancel_pending, process_cancel_option, process_fill
+from nexus.ledger import (
+    process_cancel,
+    process_cancel_failed,
+    process_cancel_option,
+    process_cancel_pending,
+    process_fill,
+    process_option_lifecycle_event,
+)
 from nexus.models import OrderStatus
 from nexus.occ import is_occ_symbol
 from nexus.sync import sync_outstanding_orders
@@ -19,6 +26,7 @@ ET = ZoneInfo("America/New_York")
 
 CANCEL_RETRY_LIMIT = 3
 CANCELLED_TERMINAL_STATES = {"cancelled", "canceled", "expired"}
+OPTION_ACTIVITY_LOOKBACK_DAYS = 14
 
 
 @dataclass
@@ -32,6 +40,7 @@ class ReconcileResult:
     ghosts_detected: list[dict] = field(default_factory=list)
     ghosts_resolved: int = 0
     cancel_failed_count: int = 0
+    option_events: list[dict] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -340,6 +349,104 @@ def _sync_broker_positions(
             result.errors.append(f"broker_position_sync({profile_name}): {e}")
 
 
+def _sync_option_lifecycle_events(
+    conn: sqlite3.Connection,
+    result: ReconcileResult,
+    dry_run: bool,
+    audit_path,
+    strategy_name: str | None = None,
+) -> None:
+    """Step 3d: Apply broker option expiry / assignment / exercise events.
+
+    These arrive in the account activity feed (OPEXP / OPASN / OPEXC), never as
+    orders, so order-based sync cannot see them. Each event is matched to the
+    open `option_positions` row for that contract on the same broker profile and
+    applied through `process_option_lifecycle_event` (idempotent per activity).
+    """
+    query = (
+        "SELECT s.id AS strategy_id, ba.profile_name FROM strategies s "
+        "JOIN broker_accounts ba ON s.broker_account_id = ba.id WHERE s.is_active = 1"
+    )
+    params: tuple = ()
+    if strategy_name is not None:
+        query += " AND s.name = ?"
+        params = (strategy_name,)
+    rows = conn.execute(query, params).fetchall()
+
+    after = (datetime.now(timezone.utc) - timedelta(days=OPTION_ACTIVITY_LOOKBACK_DAYS)).strftime("%Y-%m-%d")
+    processed_profiles: set[str] = set()
+    for row in rows:
+        profile_name = row["profile_name"]
+        if profile_name in processed_profiles:
+            continue
+        processed_profiles.add(profile_name)
+        profile_strategy_ids = [r["strategy_id"] for r in rows if r["profile_name"] == profile_name]
+
+        try:
+            activities = AlpacaBroker(profile_name).list_option_activities(after)
+        except RuntimeError as e:
+            result.errors.append(f"option_lifecycle_sync({profile_name}): {e}")
+            continue
+
+        for act in activities:
+            if conn.execute(
+                "SELECT 1 FROM option_lifecycle_events WHERE activity_id = ?",
+                (act.activity_id,),
+            ).fetchone():
+                continue
+
+            placeholders = ",".join("?" * len(profile_strategy_ids))
+            candidates = conn.execute(
+                "SELECT id, strategy_id, symbol, qty, opened_at FROM option_positions "
+                f"WHERE symbol = ? AND qty > 0 AND strategy_id IN ({placeholders})",
+                (act.symbol, *profile_strategy_ids),
+            ).fetchall()
+            # A position opened after the event is a different holding of a
+            # (re-used) contract; the event does not apply to it.
+            candidates = [
+                c for c in candidates
+                if not c["opened_at"] or _parse_ts(c["opened_at"]) <= _parse_ts(act.created_at)
+            ]
+            if not candidates:
+                continue  # not tracked by Nexus (already closed or other owner)
+            if len(candidates) > 1:
+                result.errors.append(
+                    f"option_lifecycle_sync: {act.activity_type} {act.symbol} matches "
+                    f"{len(candidates)} strategies; resolve manually"
+                )
+                continue
+
+            cand = candidates[0]
+            if dry_run:
+                result.option_events.append({
+                    "activity_id": act.activity_id,
+                    "activity_type": act.activity_type,
+                    "symbol": act.symbol,
+                    "qty": act.qty,
+                    "status": "would_apply",
+                })
+                continue
+
+            try:
+                summary = process_option_lifecycle_event(
+                    conn, act.activity_id, act.activity_type, cand["id"], act.qty
+                )
+            except ValueError as e:
+                conn.rollback()
+                result.errors.append(
+                    f"option_lifecycle_sync: {act.activity_type} {act.symbol}: {e}"
+                )
+                continue
+            result.option_events.append(summary)
+            log_event(audit_path, {"event": "option_lifecycle_applied", **summary})
+
+
+def _parse_ts(value: str) -> datetime:
+    """Parse an ISO timestamp (naive values are treated as UTC)."""
+    ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
 def _cleanup_orphan_reservations(
     conn: sqlite3.Connection, result: ReconcileResult, dry_run: bool
 ) -> None:
@@ -584,6 +691,9 @@ def run_reconcile(
 
     # Step 3c: Reconcile closed positions against broker ground truth (always runs)
     _sync_broker_positions(conn, result, dry_run, strategy_name=strategy_name)
+
+    # Step 3d: Option expiry / assignment / exercise from the activity feed
+    _sync_option_lifecycle_events(conn, result, dry_run, audit_path, strategy_name=strategy_name)
 
     # Step 4: Orphan cleanup (skip outside market hours if configured)
     if not outside_market:

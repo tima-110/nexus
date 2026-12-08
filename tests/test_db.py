@@ -35,6 +35,7 @@ class TestInitDb:
             "transactions",
             "reservations",
             "option_positions",
+            "option_lifecycle_events",
         }
 
     def test_idempotent_double_call(self, empty_conn):
