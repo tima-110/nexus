@@ -127,6 +127,28 @@ def init_db(conn: sqlite3.Connection) -> None:
             qty                 INTEGER NOT NULL,
             processed_at        TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS position_archive (
+            id                   INTEGER PRIMARY KEY,
+            original_position_id INTEGER,
+            strategy_id          INTEGER NOT NULL,
+            strategy_name        TEXT,
+            asset_class          TEXT    NOT NULL DEFAULT 'equity',
+            symbol               TEXT    NOT NULL,
+            underlying           TEXT,
+            option_right         TEXT,
+            side                 TEXT    NOT NULL,
+            qty                  INTEGER NOT NULL,
+            avg_entry_price      REAL,
+            strike               REAL,
+            expiry               TEXT,
+            origin_order_id      INTEGER,
+            opened_at            TEXT,
+            closed_at            TEXT,
+            archive_reason       TEXT    NOT NULL,
+            actor                TEXT,
+            archived_at          TEXT    NOT NULL
+        );
         """
     )
     conn.commit()

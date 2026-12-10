@@ -80,6 +80,93 @@ def record_transaction(
     return cur.lastrowid
 
 
+def archive_position(
+    conn: sqlite3.Connection,
+    position_id: int,
+    reason: str,
+    actor: str = "system",
+    closed_at: str | None = None,
+) -> int | None:
+    """Snapshot an equity position into position_archive and remove the active row."""
+    row = conn.execute(
+        "SELECT p.*, s.name AS strategy_name FROM positions p "
+        "LEFT JOIN strategies s ON p.strategy_id = s.id WHERE p.id = ?",
+        (position_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    now = _now()
+    side = "short" if (row["qty"] or 0) < 0 else "long"
+    cur = conn.execute(
+        "INSERT INTO position_archive ("
+        "  original_position_id, strategy_id, strategy_name, asset_class, symbol,"
+        "  side, qty, avg_entry_price, opened_at, closed_at, archive_reason, actor, archived_at"
+        ") VALUES (?, ?, ?, 'equity', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            row["id"],
+            row["strategy_id"],
+            row["strategy_name"],
+            row["symbol"],
+            side,
+            row["qty"],
+            row["avg_entry_price"],
+            row["opened_at"],
+            closed_at or now,
+            reason,
+            actor,
+            now,
+        ),
+    )
+    conn.execute("DELETE FROM positions WHERE id = ?", (position_id,))
+    return cur.lastrowid
+
+
+def archive_option_position(
+    conn: sqlite3.Connection,
+    option_position_id: int,
+    reason: str,
+    actor: str = "system",
+    closed_at: str | None = None,
+) -> int | None:
+    """Snapshot an option position into position_archive and remove the active row."""
+    row = conn.execute(
+        "SELECT op.*, s.name AS strategy_name FROM option_positions op "
+        "LEFT JOIN strategies s ON op.strategy_id = s.id WHERE op.id = ?",
+        (option_position_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    now = _now()
+    cur = conn.execute(
+        "INSERT INTO position_archive ("
+        "  original_position_id, strategy_id, strategy_name, asset_class, symbol,"
+        "  underlying, option_right, side, qty, avg_entry_price, strike, expiry,"
+        "  origin_order_id, opened_at, closed_at, archive_reason, actor, archived_at"
+        ") VALUES (?, ?, ?, 'option', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            row["id"],
+            row["strategy_id"],
+            row["strategy_name"],
+            row["symbol"],
+            row["underlying"],
+            row["option_right"],
+            row["side"],
+            row["qty"],
+            row["avg_entry_price"],
+            row["strike"],
+            row["expiry"],
+            row["origin_order_id"],
+            row["opened_at"],
+            closed_at or now,
+            reason,
+            actor,
+            now,
+        ),
+    )
+    conn.execute("DELETE FROM option_positions WHERE id = ?", (option_position_id,))
+    return cur.lastrowid
+
+
 def update_position_on_fill(
     conn: sqlite3.Connection,
     strategy_id: int,
@@ -87,19 +174,21 @@ def update_position_on_fill(
     side: str,
     qty: int,
     price: float,
+    actor: str = "system",
+    close_reason: str = "fill_close",
 ) -> None:
     """Create or update position record after a fill.
 
     Handles four transitions:
     1. Buy when flat or long (qty >= 0): open/increase long position, update avg_entry_price.
-    2. Buy when short (qty < 0): buy-to-cover; increase qty toward 0 (delete row if >= 0).
-    3. Sell when long (qty > 0): close/reduce long position; decrease qty toward 0 (delete row if <= 0).
+    2. Buy when short (qty < 0): buy-to-cover; increase qty toward 0 (archive row if >= 0).
+    3. Sell when long (qty > 0): close/reduce long position; decrease qty toward 0 (archive row if <= 0).
     4. Sell when flat or short (qty <= 0): open/increase short position (negative qty), update avg_entry_price.
     """
     now = _now()
     if side == OrderSide.buy:
         row = conn.execute(
-            "SELECT qty, avg_entry_price FROM positions WHERE strategy_id = ? AND symbol = ?",
+            "SELECT id, qty, avg_entry_price FROM positions WHERE strategy_id = ? AND symbol = ?",
             (strategy_id, symbol),
         ).fetchone()
         if row is None:
@@ -112,10 +201,13 @@ def update_position_on_fill(
             # Buy-to-cover an existing short position
             new_qty = row["qty"] + qty
             if new_qty >= 0:
-                conn.execute(
-                    "DELETE FROM positions WHERE strategy_id = ? AND symbol = ?",
-                    (strategy_id, symbol),
-                )
+                archive_position(conn, row["id"], close_reason, actor=actor, closed_at=now)
+                if new_qty > 0:
+                    conn.execute(
+                        "INSERT INTO positions (strategy_id, symbol, qty, reserved_qty, avg_entry_price, "
+                        "opened_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)",
+                        (strategy_id, symbol, new_qty, price, now, now),
+                    )
             else:
                 conn.execute(
                     "UPDATE positions SET qty = ?, updated_at = ? "
@@ -135,7 +227,7 @@ def update_position_on_fill(
     else:
         # sell side
         row = conn.execute(
-            "SELECT qty, avg_entry_price FROM positions WHERE strategy_id = ? AND symbol = ?",
+            "SELECT id, qty, avg_entry_price FROM positions WHERE strategy_id = ? AND symbol = ?",
             (strategy_id, symbol),
         ).fetchone()
         if row is None:
@@ -160,10 +252,13 @@ def update_position_on_fill(
             # Close/reduce existing long position
             new_qty = row["qty"] - qty
             if new_qty <= 0:
-                conn.execute(
-                    "DELETE FROM positions WHERE strategy_id = ? AND symbol = ?",
-                    (strategy_id, symbol),
-                )
+                archive_position(conn, row["id"], close_reason, actor=actor, closed_at=now)
+                if new_qty < 0:
+                    conn.execute(
+                        "INSERT INTO positions (strategy_id, symbol, qty, reserved_qty, avg_entry_price, "
+                        "opened_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)",
+                        (strategy_id, symbol, new_qty, price, now, now),
+                    )
             else:
                 conn.execute(
                     "UPDATE positions SET qty = ?, updated_at = ? "
@@ -230,7 +325,9 @@ def process_fill(
     record_transaction(conn, strategy_id, order_id, txn_type, amount, actor)
 
     # Step 5: update position
-    update_position_on_fill(conn, strategy_id, symbol, side, filled_qty, filled_avg_price)
+    update_position_on_fill(
+        conn, strategy_id, symbol, side, filled_qty, filled_avg_price, actor=actor
+    )
 
     # Step 6: commit
     conn.commit()
@@ -387,9 +484,8 @@ def process_option_fill(
             old_qty = existing_long["qty"]
             new_qty = old_qty - filled_qty
             if new_qty <= 0:
-                conn.execute(
-                    "DELETE FROM option_positions WHERE id = ?",
-                    (existing_long["id"],),
+                archive_option_position(
+                    conn, existing_long["id"], "option_close", actor=actor, closed_at=now
                 )
             else:
                 conn.execute(
@@ -428,9 +524,8 @@ def process_option_fill(
             old_qty = existing_short["qty"]
             new_qty = old_qty - filled_qty
             if new_qty <= 0:
-                conn.execute(
-                    "DELETE FROM option_positions WHERE id = ?",
-                    (existing_short["id"],),
+                archive_option_position(
+                    conn, existing_short["id"], "option_close", actor=actor, closed_at=now
                 )
             else:
                 conn.execute(
@@ -552,9 +647,13 @@ def process_option_lifecycle_event(
             if side == "short":
                 release_shares(conn, strategy_id, pos["underlying"], shares)
 
+    label = {"OPEXP": "expire", "OPASN": "assign", "OPEXC": "exercise"}[activity_type]
+
     # Option position + collateral
     if new_qty <= 0:
-        conn.execute("DELETE FROM option_positions WHERE id = ?", (pos["id"],))
+        archive_option_position(
+            conn, pos["id"], f"option_{label}", actor=actor, closed_at=now
+        )
     else:
         conn.execute(
             "UPDATE option_positions SET qty = ?, updated_at = ? WHERE id = ?",
@@ -571,7 +670,6 @@ def process_option_lifecycle_event(
                 (new_qty, old_qty, pos["origin_order_id"]),
             )
 
-    label = {"OPEXP": "expire", "OPASN": "assign", "OPEXC": "exercise"}[activity_type]
     record_transaction(
         conn, strategy_id, pos["origin_order_id"], f"{label}_{side}_{right}", 0.0, actor,
         note=f"{activity_type} {pos['symbol']} x{applied_qty} (activity {activity_id})",
@@ -580,7 +678,14 @@ def process_option_lifecycle_event(
     equity_amount = 0.0
     if equity_side is not None:
         update_position_on_fill(
-            conn, strategy_id, pos["underlying"], equity_side, shares, strike
+            conn,
+            strategy_id,
+            pos["underlying"],
+            equity_side,
+            shares,
+            strike,
+            actor=actor,
+            close_reason=f"option_{label}",
         )
         equity_amount = shares * strike if equity_side == OrderSide.sell else -shares * strike
         record_transaction(
@@ -651,3 +756,187 @@ def process_cancel_failed(conn: sqlite3.Connection, order_id: int) -> None:
         (OrderStatus.cancel_failed, _now(), order_id),
     )
     conn.commit()
+
+
+def restore_equity_position(
+    conn: sqlite3.Connection,
+    strategy_id: int,
+    symbol: str,
+    qty: int,
+    avg_entry_price: float,
+    opened_at: str | None = None,
+    adjust_cash: bool = False,
+    actor: str = "cli:position_reconcile",
+    note: str | None = None,
+) -> dict:
+    """Restore or top up an equity position from broker ground truth.
+
+    Adds *qty* shares (positive for long, negative for short) to the strategy's
+    `positions` row for *symbol* (inserting if missing). When *adjust_cash* is
+    False (the default, when cash was already debited on original fill/assign),
+    records a $0.00 audit adjustment transaction so `balance_consistent` holds.
+    """
+    if qty == 0:
+        raise ValueError("restore quantity must be non-zero")
+
+    now = _now()
+    existing = conn.execute(
+        "SELECT id, qty, avg_entry_price, opened_at FROM positions "
+        "WHERE strategy_id = ? AND symbol = ?",
+        (strategy_id, symbol),
+    ).fetchone()
+
+    if existing is None:
+        eff_opened = opened_at or now
+        conn.execute(
+            "INSERT INTO positions (strategy_id, symbol, qty, reserved_qty, avg_entry_price, "
+            "opened_at, updated_at) VALUES (?, ?, ?, 0, ?, ?, ?)",
+            (strategy_id, symbol, qty, avg_entry_price, eff_opened, now),
+        )
+        new_qty = qty
+        action = "inserted"
+    else:
+        old_qty = existing["qty"] or 0
+        new_qty = old_qty + qty
+        if new_qty == 0:
+            archive_position(
+                conn, existing["id"], "reconcile_restore_flat", actor=actor, closed_at=now
+            )
+            action = "archived_flat"
+        else:
+            old_avg = existing["avg_entry_price"]
+            if old_qty != 0 and old_avg is not None and (old_qty > 0) == (qty > 0):
+                new_avg = (
+                    (abs(old_qty) * float(old_avg)) + (abs(qty) * avg_entry_price)
+                ) / abs(new_qty)
+            else:
+                new_avg = avg_entry_price
+            conn.execute(
+                "UPDATE positions SET qty = ?, avg_entry_price = ?, updated_at = ? "
+                "WHERE id = ?",
+                (new_qty, new_avg, now, existing["id"]),
+            )
+            action = "updated"
+
+    cash_delta = -(qty * avg_entry_price) if adjust_cash else 0.0
+    tx_note = note or (
+        f"Restore {qty:+d} {symbol} @ ${avg_entry_price:.4f}"
+        + (" (cash adjusted)" if adjust_cash else " (ledger cash unchanged)")
+    )
+    record_transaction(
+        conn,
+        strategy_id,
+        None,
+        TransactionType.adjustment.value,
+        cash_delta,
+        actor,
+        note=tx_note,
+    )
+    conn.commit()
+    return {
+        "asset_class": "equity",
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "restored_qty": qty,
+        "new_qty": new_qty,
+        "avg_entry_price": avg_entry_price,
+        "cash_delta": cash_delta,
+        "action": action,
+    }
+
+
+def restore_option_position(
+    conn: sqlite3.Connection,
+    strategy_id: int,
+    symbol: str,
+    underlying: str,
+    option_right: str,
+    side: str,
+    qty: int,
+    avg_entry_price: float,
+    strike: float,
+    expiry: str,
+    opened_at: str | None = None,
+    adjust_cash: bool = False,
+    actor: str = "cli:position_reconcile",
+    note: str | None = None,
+) -> dict:
+    """Restore or top up an option position from broker ground truth."""
+    if qty <= 0:
+        raise ValueError("option restore quantity must be positive")
+    if side not in ("short", "long"):
+        raise ValueError(f"invalid option side {side!r}")
+
+    now = _now()
+    existing = conn.execute(
+        "SELECT id, qty, avg_entry_price, side FROM option_positions "
+        "WHERE strategy_id = ? AND symbol = ?",
+        (strategy_id, symbol),
+    ).fetchone()
+
+    if existing is None:
+        eff_opened = opened_at or now
+        conn.execute(
+            "INSERT INTO option_positions "
+            "(strategy_id, symbol, underlying, option_right, side, qty, "
+            "avg_entry_price, strike, expiry, opened_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                strategy_id,
+                symbol,
+                underlying,
+                option_right,
+                side,
+                qty,
+                avg_entry_price,
+                strike,
+                expiry,
+                eff_opened,
+                now,
+            ),
+        )
+        new_qty = qty
+        action = "inserted"
+    else:
+        old_qty = existing["qty"] or 0
+        old_avg = float(existing["avg_entry_price"] or 0.0)
+        new_qty = old_qty + qty
+        new_avg = ((old_qty * old_avg) + (qty * avg_entry_price)) / new_qty if new_qty > 0 else avg_entry_price
+        conn.execute(
+            "UPDATE option_positions SET qty = ?, avg_entry_price = ?, updated_at = ? "
+            "WHERE id = ?",
+            (new_qty, new_avg, now, existing["id"]),
+        )
+        action = "updated"
+
+    premium_value = _option_fill_value(qty, avg_entry_price)
+    if adjust_cash:
+        cash_delta = premium_value if side == "short" else -premium_value
+    else:
+        cash_delta = 0.0
+
+    tx_note = note or (
+        f"Restore {side} {qty}x {symbol} @ ${avg_entry_price:.4f}"
+        + (" (cash adjusted)" if adjust_cash else " (ledger cash unchanged)")
+    )
+    record_transaction(
+        conn,
+        strategy_id,
+        None,
+        TransactionType.adjustment.value,
+        cash_delta,
+        actor,
+        note=tx_note,
+    )
+    conn.commit()
+    return {
+        "asset_class": "option",
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "side": side,
+        "restored_qty": qty,
+        "new_qty": new_qty,
+        "avg_entry_price": avg_entry_price,
+        "cash_delta": cash_delta,
+        "action": action,
+    }

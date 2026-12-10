@@ -9,6 +9,7 @@ from pathlib import Path
 
 from nexus.broker import AlpacaBroker
 from nexus.config import NexusConfig, get_audit_path
+from nexus.reconciler import find_position_discrepancies
 from nexus.schedule.cron import get_schedule_status
 
 
@@ -27,6 +28,7 @@ def run_doctor(conn: sqlite3.Connection, config: NexusConfig) -> list[DoctorChec
     checks.append(_check_no_orphaned_reservations(conn))
     checks.append(_check_no_stale_orders(conn))
     checks.append(_check_balance_consistent(conn))
+    checks.append(_check_positions_consistent(conn))
     checks.append(_check_timestamps_iso(conn))
     checks.append(_check_audit_writable(config))
     checks.append(_check_cron_installed())
@@ -46,6 +48,7 @@ def _check_db_valid(conn: sqlite3.Connection) -> DoctorCheck:
             "strategies",
             "orders",
             "positions",
+            "position_archive",
             "transactions",
             "reservations",
         }
@@ -176,6 +179,45 @@ def _check_balance_consistent(conn: sqlite3.Connection) -> DoctorCheck:
                 detail=f"inconsistent: {', '.join(inconsistent)}",
             )
         return DoctorCheck(name=name, passed=True, detail="all balances consistent")
+    except Exception as e:
+        return DoctorCheck(name=name, passed=False, detail=str(e))
+
+
+def _check_positions_consistent(conn: sqlite3.Connection) -> DoctorCheck:
+    """Compare aggregated Nexus positions against live broker positions per profile."""
+    name = "positions_consistent"
+    try:
+        acct_count = conn.execute("SELECT COUNT(*) FROM broker_accounts").fetchone()[0]
+        if acct_count == 0:
+            return DoctorCheck(
+                name=name,
+                passed=True,
+                detail="no broker accounts registered",
+            )
+        report = find_position_discrepancies(conn, include_options=True)
+        parts: list[str] = []
+        for eq in report.equity:
+            parts.append(
+                f"{eq['profile']}:{eq['symbol']} (broker={eq['broker_qty']}, nexus={eq['nexus_qty']})"
+            )
+        for op in report.options:
+            parts.append(
+                f"{op['profile']}:{op['symbol']}[{op['side']}] (broker={op['broker_qty']}, nexus={op['nexus_qty']})"
+            )
+        if report.unreachable:
+            parts.append(f"unreachable={','.join(report.unreachable)}")
+
+        if parts:
+            return DoctorCheck(
+                name=name,
+                passed=False,
+                detail="; ".join(parts),
+            )
+        return DoctorCheck(
+            name=name,
+            passed=True,
+            detail="all equity and option positions match broker",
+        )
     except Exception as e:
         return DoctorCheck(name=name, passed=False, detail=str(e))
 

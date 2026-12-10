@@ -622,3 +622,128 @@ class TestCancellationSync:
 
         # One list_orders call (not two)
         assert mock_broker.list_orders.call_count == 1
+
+
+class TestPositionArchivalAndDiscrepancies:
+    @patch("nexus.reconciler.AlpacaBroker")
+    def test_sync_broker_positions_archives_instead_of_deleting(
+        self, mock_broker_cls, conn, sample_strategy, tmp_path
+    ):
+        """Missing broker position is archived to position_archive and logged."""
+        from nexus.reconciler import _sync_broker_positions
+
+        now = _now()
+        conn.execute(
+            "INSERT INTO positions (strategy_id, symbol, qty, reserved_qty, avg_entry_price, opened_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (sample_strategy, "BIL", 265, 0, 91.68, now, now),
+        )
+        conn.commit()
+
+        mock_broker = MagicMock()
+        mock_broker_cls.return_value = mock_broker
+        mock_broker.get_positions.return_value = []
+
+        audit_path = tmp_path / "audit.jsonl"
+        result = ReconcileResult()
+        _sync_broker_positions(conn, result, dry_run=False, audit_path=audit_path)
+
+        assert conn.execute("SELECT COUNT(*) FROM positions").fetchone()[0] == 0
+        arch = conn.execute("SELECT * FROM position_archive").fetchall()
+        assert len(arch) == 1
+        assert arch[0]["symbol"] == "BIL"
+        assert arch[0]["qty"] == 265
+        assert arch[0]["archive_reason"] == "reconcile_broker_flat"
+        assert arch[0]["strategy_name"] == "test_strat"
+        assert "position_archived" in audit_path.read_text()
+
+    @patch("nexus.reconciler.AlpacaBroker")
+    def test_sync_broker_positions_skips_when_get_account_fails(
+        self, mock_broker_cls, conn, sample_strategy, tmp_path
+    ):
+        """Transient broker failure on get_account prevents archiving local positions."""
+        from nexus.reconciler import _sync_broker_positions
+
+        now = _now()
+        conn.execute(
+            "INSERT INTO positions (strategy_id, symbol, qty, reserved_qty, avg_entry_price, opened_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (sample_strategy, "BIL", 265, 0, 91.68, now, now),
+        )
+        conn.commit()
+
+        mock_broker = MagicMock()
+        mock_broker_cls.return_value = mock_broker
+        mock_broker.get_account.side_effect = RuntimeError("timeout")
+
+        result = ReconcileResult()
+        _sync_broker_positions(conn, result, dry_run=False, audit_path=tmp_path / "audit.jsonl")
+
+        assert conn.execute("SELECT COUNT(*) FROM positions").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM position_archive").fetchone()[0] == 0
+        assert len(result.errors) == 1
+
+    def test_infer_position_owner_from_orders_and_assignment(self, conn, sample_broker):
+        """infer_position_owner identifies strategy from filled orders and OPASN notes."""
+        from nexus.reconciler import infer_position_owner
+
+        now = _now()
+        s1 = conn.execute(
+            "INSERT INTO strategies (name, broker_account_id, cash_balance, is_active, created_at) "
+            "VALUES ('core_rotation', ?, 700.0, 1, ?)",
+            (sample_broker, now),
+        ).lastrowid
+        s2 = conn.execute(
+            "INSERT INTO strategies (name, broker_account_id, cash_balance, is_active, created_at) "
+            "VALUES ('the_wheel', ?, 23000.0, 1, ?)",
+            (sample_broker, now),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO orders (strategy_id, symbol, side, qty, order_type, status, filled_qty, filled_at, created_at) "
+            "VALUES (?, 'BIL', 'buy', 265, 'market', 'filled', 265, ?, ?)",
+            (s1, now, now),
+        )
+        conn.execute(
+            "INSERT INTO transactions (strategy_id, type, amount, actor, note, created_at) "
+            "VALUES (?, 'assign_buy_shares', -8600.0, 'system:reconciler', 'buy 100 WFC @ 86.00 via WFC261204P00086000', ?)",
+            (s2, now),
+        )
+        conn.commit()
+
+        sid_bil, sname_bil, _, src_bil = infer_position_owner(conn, sample_broker, "BIL")
+        assert sid_bil == s1
+        assert sname_bil == "core_rotation"
+        assert src_bil == "filled_orders"
+
+        sid_wfc, sname_wfc, _, src_wfc = infer_position_owner(conn, sample_broker, "WFC")
+        assert sid_wfc == s2
+        assert sname_wfc == "the_wheel"
+        assert src_wfc == "option_assignment"
+
+    def test_infer_position_owner_flags_ambiguity(self, conn, sample_broker):
+        """infer_position_owner refuses when two strategies traded the same symbol."""
+        from nexus.reconciler import infer_position_owner
+
+        now = _now()
+        s1 = conn.execute(
+            "INSERT INTO strategies (name, broker_account_id, cash_balance, is_active, created_at) "
+            "VALUES ('strat_1', ?, 1000.0, 1, ?)",
+            (sample_broker, now),
+        ).lastrowid
+        s2 = conn.execute(
+            "INSERT INTO strategies (name, broker_account_id, cash_balance, is_active, created_at) "
+            "VALUES ('strat_2', ?, 1000.0, 1, ?)",
+            (sample_broker, now),
+        ).lastrowid
+        for sid in (s1, s2):
+            conn.execute(
+                "INSERT INTO orders (strategy_id, symbol, side, qty, order_type, status, filled_qty, filled_at, created_at) "
+                "VALUES (?, 'AAPL', 'buy', 5, 'market', 'filled', 5, ?, ?)",
+                (sid, now, now),
+            )
+        conn.commit()
+
+        sid, sname, _, reason = infer_position_owner(conn, sample_broker, "AAPL")
+        assert sid is None
+        assert sname is None
+        assert "ambiguous" in reason

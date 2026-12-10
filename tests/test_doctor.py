@@ -271,3 +271,60 @@ class TestCronCheck:
         checks = run_doctor(conn, config)
         check = _find_check(checks, "cron_installed")
         assert check.passed is False
+
+
+class TestPositionsConsistent:
+    @patch("nexus.doctor.get_schedule_status", return_value={"installed": False, "schedule": None, "command": None})
+    @patch("nexus.reconciler.AlpacaBroker")
+    def test_positions_consistent_passes_when_matching(self, mock_broker_cls, mock_cron, conn, sample_strategy):
+        from decimal import Decimal
+        from nexus.broker.types import BrokerOptionPosition, BrokerPosition
+
+        now = _now()
+        conn.execute(
+            "INSERT INTO positions (strategy_id, symbol, qty, reserved_qty, avg_entry_price, opened_at, updated_at) "
+            "VALUES (?, 'BIL', 265, 0, 91.68, ?, ?)",
+            (sample_strategy, now, now),
+        )
+        conn.execute(
+            "INSERT INTO option_positions (strategy_id, symbol, underlying, option_right, side, qty, "
+            "avg_entry_price, strike, expiry, opened_at, updated_at) "
+            "VALUES (?, 'WFC261231C00083000', 'WFC', 'call', 'short', 1, 0.89, 83.0, '2026-12-31', ?, ?)",
+            (sample_strategy, now, now),
+        )
+        conn.commit()
+
+        mock_broker = MagicMock()
+        mock_broker_cls.return_value = mock_broker
+        mock_broker.get_positions.return_value = [
+            BrokerPosition("BIL", 265, Decimal("91.68"), Decimal("91.50"), Decimal("-47.70")),
+        ]
+        mock_broker.list_option_positions.return_value = [
+            BrokerOptionPosition(
+                "WFC261231C00083000", "WFC", "short", -1,
+                Decimal("0.89"), Decimal("0.80"), Decimal("9.0"),
+                Decimal("83.0"), "2026-12-31", "call",
+            ),
+        ]
+
+        checks = run_doctor(conn, NexusConfig())
+        check = _find_check(checks, "positions_consistent")
+        assert check.passed is True
+
+    @patch("nexus.doctor.get_schedule_status", return_value={"installed": False, "schedule": None, "command": None})
+    @patch("nexus.reconciler.AlpacaBroker")
+    def test_positions_consistent_flags_missing_equity(self, mock_broker_cls, mock_cron, conn, sample_strategy):
+        from decimal import Decimal
+        from nexus.broker.types import BrokerPosition
+
+        mock_broker = MagicMock()
+        mock_broker_cls.return_value = mock_broker
+        mock_broker.get_positions.return_value = [
+            BrokerPosition("WFC", 100, Decimal("86.00"), Decimal("79.00"), Decimal("-700.00")),
+        ]
+        mock_broker.list_option_positions.return_value = []
+
+        checks = run_doctor(conn, NexusConfig())
+        check = _find_check(checks, "positions_consistent")
+        assert check.passed is False
+        assert "WFC (broker=100, nexus=0)" in check.detail

@@ -11,6 +11,7 @@ from nexus.audit import log_event
 from nexus.broker import AlpacaBroker
 from nexus.config import NexusConfig, get_audit_path
 from nexus.ledger import (
+    archive_position,
     process_cancel,
     process_cancel_failed,
     process_cancel_option,
@@ -304,10 +305,15 @@ def _sync_broker_positions(
     conn: sqlite3.Connection,
     result: ReconcileResult,
     dry_run: bool,
+    audit_path=None,
     strategy_name: str | None = None,
 ) -> None:
     """Step 3c: Reconcile local positions against broker ground truth.
-    If a position exists in Nexus but the broker reports 0 shares / no position, remove it."""
+
+    If a position exists in Nexus but the broker reports 0 shares / no position,
+    archive it into `position_archive` (never hard-delete) and log an audit event.
+    Verifies `get_account()` succeeds per profile before trusting `get_positions()`.
+    """
     if strategy_name is not None:
         rows = conn.execute(
             "SELECT s.id AS strategy_id, s.name AS strategy_name, ba.profile_name "
@@ -322,31 +328,61 @@ def _sync_broker_positions(
             "WHERE s.is_active = 1"
         ).fetchall()
 
+    profile_cache: dict[str, dict] = {}
+    profile_errors: set[str] = set()
+
     for row in rows:
         strategy_id = row["strategy_id"]
+        strat_name = row["strategy_name"]
         profile_name = row["profile_name"]
-        try:
-            broker = AlpacaBroker(profile_name)
-            broker_positions = {p.symbol: p for p in broker.get_positions()}
-            local_positions = conn.execute(
-                "SELECT id, symbol, qty FROM positions WHERE strategy_id = ?",
-                (strategy_id,),
-            ).fetchall()
-            for lp in local_positions:
-                sym = lp["symbol"]
-                bp = broker_positions.get(sym)
-                if bp is None or float(bp.qty) == 0.0:
-                    if not dry_run:
-                        conn.execute("DELETE FROM positions WHERE id = ?", (lp["id"],))
-                        conn.execute(
-                            "DELETE FROM reservations WHERE order_id IN ("
-                            "SELECT id FROM orders WHERE strategy_id = ? AND symbol = ?)",
-                            (strategy_id, sym),
-                        )
-                        conn.commit()
-                        result.positions_synced += 1
-        except RuntimeError as e:
-            result.errors.append(f"broker_position_sync({profile_name}): {e}")
+        if profile_name in profile_errors:
+            continue
+
+        if profile_name not in profile_cache:
+            try:
+                broker = AlpacaBroker(profile_name)
+                # Confirm broker account is genuinely reachable before trusting an empty list.
+                broker.get_account()
+                profile_cache[profile_name] = {p.symbol: p for p in broker.get_positions()}
+            except RuntimeError as e:
+                profile_errors.add(profile_name)
+                result.errors.append(f"broker_position_sync({profile_name}): {e}")
+                continue
+
+        broker_positions = profile_cache[profile_name]
+        local_positions = conn.execute(
+            "SELECT id, symbol, qty, avg_entry_price FROM positions WHERE strategy_id = ?",
+            (strategy_id,),
+        ).fetchall()
+        for lp in local_positions:
+            sym = lp["symbol"]
+            bp = broker_positions.get(sym)
+            if bp is None or float(bp.qty) == 0.0:
+                if not dry_run:
+                    archive_position(
+                        conn,
+                        lp["id"],
+                        "reconcile_broker_flat",
+                        actor="system:reconciler",
+                    )
+                    conn.execute(
+                        "DELETE FROM reservations WHERE order_id IN ("
+                        "SELECT id FROM orders WHERE strategy_id = ? AND symbol = ?)",
+                        (strategy_id, sym),
+                    )
+                    conn.commit()
+                    if audit_path is not None:
+                        log_event(audit_path, {
+                            "event": "position_archived",
+                            "strategy": strat_name,
+                            "strategy_id": strategy_id,
+                            "symbol": sym,
+                            "qty": lp["qty"],
+                            "avg_entry_price": lp["avg_entry_price"],
+                            "reason": "reconcile_broker_flat",
+                            "actor": "system:reconciler",
+                        })
+                    result.positions_synced += 1
 
 
 def _sync_option_lifecycle_events(
@@ -690,7 +726,9 @@ def run_reconcile(
     _sync_unrecorded_broker_fills(conn, result, dry_run, strategy_name=strategy_name)
 
     # Step 3c: Reconcile closed positions against broker ground truth (always runs)
-    _sync_broker_positions(conn, result, dry_run, strategy_name=strategy_name)
+    _sync_broker_positions(
+        conn, result, dry_run, audit_path=audit_path, strategy_name=strategy_name
+    )
 
     # Step 3d: Option expiry / assignment / exercise from the activity feed
     _sync_option_lifecycle_events(conn, result, dry_run, audit_path, strategy_name=strategy_name)
@@ -704,3 +742,204 @@ def run_reconcile(
     _sync_cancellation_state(conn, result, dry_run, audit_path)
 
     return result
+
+
+@dataclass
+class PositionDiscrepancyReport:
+    equity: list[dict] = field(default_factory=list)
+    options: list[dict] = field(default_factory=list)
+    unreachable: list[str] = field(default_factory=list)
+
+
+def find_position_discrepancies(
+    conn: sqlite3.Connection,
+    profile_filter: str | None = None,
+    include_options: bool = True,
+) -> PositionDiscrepancyReport:
+    """Compare live Alpaca positions against Nexus open positions per broker profile."""
+    report = PositionDiscrepancyReport()
+    query = "SELECT id, profile_name FROM broker_accounts"
+    params: tuple = ()
+    if profile_filter is not None:
+        query += " WHERE profile_name = ?"
+        params = (profile_filter,)
+    query += " ORDER BY id"
+
+    accounts = conn.execute(query, params).fetchall()
+    for acct in accounts:
+        acct_id = acct["id"]
+        profile = acct["profile_name"]
+        try:
+            broker = AlpacaBroker(profile)
+            broker_eq_list = broker.get_positions()
+            broker_opt_list = broker.list_option_positions() if include_options else []
+        except RuntimeError:
+            report.unreachable.append(profile)
+            continue
+
+        broker_eq: dict[str, dict] = {}
+        for p in broker_eq_list:
+            q = int(p.qty)
+            if q == 0:
+                continue
+            if p.symbol not in broker_eq:
+                broker_eq[p.symbol] = {
+                    "qty": q,
+                    "avg_entry_price": float(p.avg_entry_price),
+                    "current_price": float(p.current_price),
+                }
+            else:
+                broker_eq[p.symbol]["qty"] += q
+
+        nexus_eq_rows = conn.execute(
+            "SELECT p.symbol, COALESCE(SUM(p.qty), 0) AS qty "
+            "FROM positions p "
+            "JOIN strategies s ON p.strategy_id = s.id "
+            "WHERE s.broker_account_id = ? AND s.is_active = 1 AND p.qty != 0 "
+            "GROUP BY p.symbol",
+            (acct_id,),
+        ).fetchall()
+        nexus_eq = {r["symbol"]: int(r["qty"]) for r in nexus_eq_rows}
+
+        for sym in sorted(set(broker_eq) | set(nexus_eq)):
+            b_info = broker_eq.get(sym)
+            b_qty = b_info["qty"] if b_info else 0
+            n_qty = nexus_eq.get(sym, 0)
+            if b_qty != n_qty:
+                report.equity.append({
+                    "profile": profile,
+                    "broker_account_id": acct_id,
+                    "symbol": sym,
+                    "broker_qty": b_qty,
+                    "nexus_qty": n_qty,
+                    "delta": b_qty - n_qty,
+                    "avg_entry_price": b_info["avg_entry_price"] if b_info else None,
+                    "current_price": b_info["current_price"] if b_info else None,
+                })
+
+        if include_options:
+            broker_opt: dict[tuple[str, str], dict] = {}
+            for op in broker_opt_list:
+                q = abs(int(op.qty))
+                if q == 0:
+                    continue
+                key = (op.symbol, op.side.lower())
+                if key not in broker_opt:
+                    broker_opt[key] = {
+                        "qty": q,
+                        "underlying": op.underlying,
+                        "option_right": op.option_right,
+                        "strike": float(op.strike),
+                        "expiry": op.expiry,
+                        "avg_entry_price": float(op.avg_entry_price),
+                    }
+                else:
+                    broker_opt[key]["qty"] += q
+
+            nexus_opt_rows = conn.execute(
+                "SELECT op.symbol, LOWER(op.side) AS side, COALESCE(SUM(op.qty), 0) AS qty, "
+                "MAX(op.underlying) AS underlying, MAX(op.option_right) AS option_right, "
+                "MAX(op.strike) AS strike, MAX(op.expiry) AS expiry "
+                "FROM option_positions op "
+                "JOIN strategies s ON op.strategy_id = s.id "
+                "WHERE s.broker_account_id = ? AND s.is_active = 1 AND op.qty > 0 "
+                "GROUP BY op.symbol, LOWER(op.side)",
+                (acct_id,),
+            ).fetchall()
+            nexus_opt = {(r["symbol"], r["side"]): r for r in nexus_opt_rows}
+
+            for key in sorted(set(broker_opt) | set(nexus_opt)):
+                sym, side = key
+                b_info = broker_opt.get(key)
+                n_row = nexus_opt.get(key)
+                b_qty = b_info["qty"] if b_info else 0
+                n_qty = int(n_row["qty"]) if n_row else 0
+                if b_qty != n_qty:
+                    report.options.append({
+                        "profile": profile,
+                        "broker_account_id": acct_id,
+                        "symbol": sym,
+                        "side": side,
+                        "underlying": (b_info or n_row)["underlying"],
+                        "option_right": (b_info or n_row)["option_right"],
+                        "strike": float((b_info or n_row)["strike"]),
+                        "expiry": (b_info or n_row)["expiry"],
+                        "broker_qty": b_qty,
+                        "nexus_qty": n_qty,
+                        "delta": b_qty - n_qty,
+                        "avg_entry_price": b_info["avg_entry_price"] if b_info else None,
+                    })
+
+    return report
+
+
+def infer_position_owner(
+    conn: sqlite3.Connection,
+    broker_account_id: int,
+    symbol: str,
+    asset_class: str = "equity",
+) -> tuple[int | None, str | None, str | None, str]:
+    """Infer unambiguous owning active strategy for a missing broker position.
+
+    Returns (strategy_id, strategy_name, opened_at, source_or_reason).
+    If unambiguous, strategy_id is non-None. Otherwise strategy_id is None and
+    source_or_reason explains why (no history or ambiguous multiple strategies).
+    """
+    # 1. Check position_archive for active strategies on this broker account
+    arch_rows = conn.execute(
+        "SELECT DISTINCT pa.strategy_id, s.name AS strategy_name, "
+        "MAX(pa.opened_at) AS opened_at "
+        "FROM position_archive pa "
+        "JOIN strategies s ON pa.strategy_id = s.id "
+        "WHERE s.broker_account_id = ? AND s.is_active = 1 "
+        "  AND pa.symbol = ? AND pa.asset_class = ? "
+        "GROUP BY pa.strategy_id, s.name",
+        (broker_account_id, symbol, asset_class),
+    ).fetchall()
+    if len(arch_rows) == 1:
+        r = arch_rows[0]
+        return r["strategy_id"], r["strategy_name"], r["opened_at"], "position_archive"
+    if len(arch_rows) > 1:
+        names = ", ".join(sorted(r["strategy_name"] for r in arch_rows))
+        return None, None, None, f"ambiguous archive history ({names})"
+
+    # 2. Check filled orders for this exact symbol on this broker account
+    ord_rows = conn.execute(
+        "SELECT o.strategy_id, s.name AS strategy_name, MAX(o.filled_at) AS filled_at "
+        "FROM orders o "
+        "JOIN strategies s ON o.strategy_id = s.id "
+        "WHERE s.broker_account_id = ? AND s.is_active = 1 "
+        "  AND o.symbol = ? AND o.status = 'filled' "
+        "GROUP BY o.strategy_id, s.name",
+        (broker_account_id, symbol),
+    ).fetchall()
+
+    # 3. For equities, also check option lifecycle assignment/exercise notes or events
+    tx_rows = []
+    if asset_class == "equity":
+        tx_rows = conn.execute(
+            "SELECT t.strategy_id, s.name AS strategy_name, MAX(t.created_at) AS created_at "
+            "FROM transactions t "
+            "JOIN strategies s ON t.strategy_id = s.id "
+            "WHERE s.broker_account_id = ? AND s.is_active = 1 "
+            "  AND t.type IN ('assign_buy_shares', 'exercise_buy_shares', 'assign_sell_shares', 'exercise_sell_shares') "
+            "  AND t.note LIKE ? "
+            "GROUP BY t.strategy_id, s.name",
+            (broker_account_id, f"% {symbol} %"),
+        ).fetchall()
+
+    candidates: dict[int, tuple[str, str | None, str]] = {}
+    for r in ord_rows:
+        candidates[r["strategy_id"]] = (r["strategy_name"], r["filled_at"], "filled_orders")
+    for r in tx_rows:
+        if r["strategy_id"] not in candidates:
+            candidates[r["strategy_id"]] = (r["strategy_name"], r["created_at"], "option_assignment")
+
+    if len(candidates) == 1:
+        sid, (sname, opened, src) = next(iter(candidates.items()))
+        return sid, sname, opened, src
+    if len(candidates) > 1:
+        names = ", ".join(sorted(v[0] for v in candidates.values()))
+        return None, None, None, f"ambiguous history ({names})"
+
+    return None, None, None, "no matching order/archive history"

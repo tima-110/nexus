@@ -523,10 +523,22 @@ def strategy_delete(
 
 
 def _purge_strategy(conn, strategy_id: int) -> None:
-    """Delete a strategy and all dependent rows."""
+    """Archive open positions then delete a strategy and all dependent rows."""
+    from nexus.ledger import archive_option_position, archive_position
+
+    for row in conn.execute(
+        "SELECT id FROM positions WHERE strategy_id = ?", (strategy_id,)
+    ).fetchall():
+        archive_position(conn, row["id"], "strategy_purged", actor="cli:strategy_delete")
+    for row in conn.execute(
+        "SELECT id FROM option_positions WHERE strategy_id = ?", (strategy_id,)
+    ).fetchall():
+        archive_option_position(conn, row["id"], "strategy_purged", actor="cli:strategy_delete")
+
     conn.execute("DELETE FROM reservations WHERE strategy_id = ?", (strategy_id,))
     conn.execute("DELETE FROM transactions WHERE strategy_id = ?", (strategy_id,))
     conn.execute("DELETE FROM orders WHERE strategy_id = ?", (strategy_id,))
     conn.execute("DELETE FROM positions WHERE strategy_id = ?", (strategy_id,))
+    conn.execute("DELETE FROM option_positions WHERE strategy_id = ?", (strategy_id,))
     conn.execute("DELETE FROM strategies WHERE id = ?", (strategy_id,))
     conn.commit()

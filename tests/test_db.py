@@ -32,6 +32,7 @@ class TestInitDb:
             "strategies",
             "orders",
             "positions",
+            "position_archive",
             "transactions",
             "reservations",
             "option_positions",
