@@ -2,6 +2,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Protocol, runtime_checkable
+
+
+@runtime_checkable
+class BrokerAdapter(Protocol):
+    """Broker-agnostic interface for market marks and account/position queries."""
+
+    def get_position_marks(
+        self,
+        symbols: list[str],
+        option_symbols: list[str] | None = None,
+    ) -> dict[str, float]:
+        """Return current/EOD mark prices keyed by symbol (equity or OCC option)."""
+        ...
 
 
 @dataclass

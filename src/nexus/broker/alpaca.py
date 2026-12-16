@@ -263,3 +263,48 @@ class AlpacaBroker:
         if price is None:
             raise RuntimeError(f"Failed to parse Alpaca response: no price field in {data}")
         return Decimal(str(price))
+
+    def get_position_marks(
+        self,
+        symbols: list[str],
+        option_symbols: list[str] | None = None,
+    ) -> dict[str, float]:
+        """Fetch current/EOD mark prices for equity and option symbols.
+
+        Uses a single `position list` call first (which includes `current_price`
+        for both equities and `us_option` contracts), then falls back to
+        `get_last_price` for any remaining equity symbols. Gracefully returns a
+        partial dict or `{}` if live quotes are unavailable.
+        """
+        eq_symbols = list(dict.fromkeys(symbols))
+        opt_symbols = list(dict.fromkeys(option_symbols or []))
+        wanted = set(eq_symbols) | set(opt_symbols)
+        if not wanted:
+            return {}
+
+        marks: dict[str, float] = {}
+        try:
+            data = self._run("position", "list")
+            if isinstance(data, list):
+                for item in data:
+                    sym = item.get("symbol")
+                    if sym not in wanted:
+                        continue
+                    raw_price = item.get("current_price")
+                    if raw_price is not None and str(raw_price).strip() != "":
+                        try:
+                            marks[sym] = float(raw_price)
+                        except (TypeError, ValueError):
+                            pass
+        except Exception:
+            pass
+
+        for sym in eq_symbols:
+            if sym in marks:
+                continue
+            try:
+                marks[sym] = float(self.get_last_price(sym))
+            except Exception:
+                continue
+
+        return marks
