@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from nexus.models import (
     OrderSide,
@@ -939,4 +940,218 @@ def restore_option_position(
         "avg_entry_price": avg_entry_price,
         "cash_delta": cash_delta,
         "action": action,
+    }
+
+
+_ET_ZONE = ZoneInfo("America/New_York")
+
+
+def _parse_iso_utc(value: str) -> datetime:
+    ts = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return ts.astimezone(UTC) if ts.tzinfo else ts.replace(tzinfo=UTC)
+
+
+def record_position_snapshots(
+    conn: sqlite3.Connection,
+    snapshot_date: str,
+    strategy_name: str | None = None,
+) -> int:
+    """Persist end-of-day equity position snapshots for active strategies."""
+    now = _now()
+    if strategy_name is not None:
+        rows = conn.execute(
+            "SELECT p.strategy_id, p.symbol, p.qty "
+            "FROM positions p "
+            "JOIN strategies s ON p.strategy_id = s.id "
+            "WHERE s.is_active = 1 AND s.name = ? AND p.qty != 0",
+            (strategy_name,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT p.strategy_id, p.symbol, p.qty "
+            "FROM positions p "
+            "JOIN strategies s ON p.strategy_id = s.id "
+            "WHERE s.is_active = 1 AND p.qty != 0"
+        ).fetchall()
+
+    for row in rows:
+        conn.execute(
+            "INSERT INTO position_snapshots (snapshot_date, strategy_id, symbol, qty, created_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(snapshot_date, strategy_id, symbol) DO UPDATE SET "
+            "qty = excluded.qty, created_at = excluded.created_at",
+            (snapshot_date, row["strategy_id"], row["symbol"], int(row["qty"]), now),
+        )
+    conn.commit()
+    return len(rows)
+
+
+def estimate_qty_entering_date(
+    conn: sqlite3.Connection,
+    strategy_id: int,
+    symbol: str,
+    target_date: str,
+) -> int:
+    """Return share quantity held by *strategy_id* in *symbol* entering *target_date* (00:00 ET).
+
+    Uses EOD `position_snapshots` strictly prior to *target_date* when no fills occurred
+    between the snapshot and *target_date*, otherwise walks backward from current
+    `positions.qty` across fills and option assignment/exercise equity transfers.
+    """
+    strat = conn.execute(
+        "SELECT created_at FROM strategies WHERE id = ?", (strategy_id,)
+    ).fetchone()
+    if strat and strat["created_at"]:
+        created_et = _parse_iso_utc(strat["created_at"]).astimezone(_ET_ZONE).date()
+        if created_et.isoformat() >= target_date:
+            return 0
+
+    target_d = datetime.strptime(target_date, "%Y-%m-%d").date()
+    cutoff_utc = datetime(
+        target_d.year, target_d.month, target_d.day, 0, 0, 0, tzinfo=_ET_ZONE
+    ).astimezone(UTC)
+
+    ord_rows = conn.execute(
+        "SELECT side, filled_qty, filled_at FROM orders "
+        "WHERE strategy_id = ? AND symbol = ? AND status = 'filled' "
+        "  AND COALESCE(asset_class, 'equity') = 'equity' "
+        "  AND COALESCE(filled_qty, 0) > 0 AND filled_at IS NOT NULL",
+        (strategy_id, symbol),
+    ).fetchall()
+
+    assign_rows = conn.execute(
+        "SELECT type, note, created_at FROM transactions "
+        "WHERE strategy_id = ? "
+        "  AND type IN ('assign_buy_shares', 'exercise_buy_shares', 'assign_sell_shares', 'exercise_sell_shares') "
+        "  AND note LIKE ?",
+        (strategy_id, f"% {symbol} %"),
+    ).fetchall()
+
+    # Check if an EOD snapshot prior to target_date has no subsequent activity before target_date
+    snap = conn.execute(
+        "SELECT snapshot_date, qty FROM position_snapshots "
+        "WHERE strategy_id = ? AND symbol = ? AND snapshot_date < ? "
+        "ORDER BY snapshot_date DESC LIMIT 1",
+        (strategy_id, symbol, target_date),
+    ).fetchone()
+    if snap is not None:
+        snap_d = datetime.strptime(snap["snapshot_date"], "%Y-%m-%d").date()
+        snap_eod_utc = datetime(
+            snap_d.year, snap_d.month, snap_d.day, 16, 0, 0, tzinfo=_ET_ZONE
+        ).astimezone(UTC)
+        has_between_fills = any(
+            snap_eod_utc <= _parse_iso_utc(r["filled_at"]) < cutoff_utc
+            for r in ord_rows
+        ) or any(
+            snap_eod_utc <= _parse_iso_utc(r["created_at"]) < cutoff_utc
+            for r in assign_rows
+            if r["created_at"]
+        )
+        if not has_between_fills:
+            return int(snap["qty"])
+
+    pos_row = conn.execute(
+        "SELECT qty FROM positions WHERE strategy_id = ? AND symbol = ?",
+        (strategy_id, symbol),
+    ).fetchone()
+    qty = int(pos_row["qty"]) if pos_row else 0
+
+    for row in ord_rows:
+        if _parse_iso_utc(row["filled_at"]) >= cutoff_utc:
+            delta = int(row["filled_qty"])
+            if str(row["side"]).lower() == "buy":
+                qty -= delta
+            else:
+                qty += delta
+
+    for row in assign_rows:
+        if not row["created_at"] or _parse_iso_utc(row["created_at"]) < cutoff_utc:
+            continue
+        parts = str(row["note"] or "").split()
+        # Format: "<buy|sell> <shares> <symbol> @ <strike> via ..."
+        if len(parts) >= 3 and parts[2] == symbol:
+            try:
+                shares = int(parts[1])
+            except ValueError:
+                continue
+            if parts[0].lower() == "buy":
+                qty -= shares
+            elif parts[0].lower() == "sell":
+                qty += shares
+
+    return qty
+
+
+def process_paper_dividend(
+    conn: sqlite3.Connection,
+    corporate_action_id: str,
+    strategy_id: int,
+    symbol: str,
+    ex_date: str,
+    payable_date: str,
+    qty: int,
+    rate: float,
+    actor: str = "system:reconciler",
+) -> dict:
+    """Credit (long) or debit (short) a simulated paper cash dividend. Idempotent per (corporate_action_id, strategy_id)."""
+    if conn.execute(
+        "SELECT 1 FROM dividend_events WHERE corporate_action_id = ? AND strategy_id = ?",
+        (corporate_action_id, strategy_id),
+    ).fetchone():
+        return {
+            "corporate_action_id": corporate_action_id,
+            "strategy_id": strategy_id,
+            "status": "already_processed",
+        }
+
+    amount = round(float(qty) * float(rate), 2)
+    if abs(amount) < 0.01:
+        return {
+            "corporate_action_id": corporate_action_id,
+            "strategy_id": strategy_id,
+            "symbol": symbol,
+            "status": "skipped_negligible",
+        }
+
+    now = _now()
+    note = (
+        f"Paper dividend {symbol}: {qty} sh @ ${rate:.6f} "
+        f"(ex={ex_date}, pay={payable_date}, ca={corporate_action_id})"
+    )
+    record_transaction(
+        conn,
+        strategy_id,
+        None,
+        TransactionType.dividend.value,
+        amount,
+        actor,
+        note=note,
+    )
+    conn.execute(
+        "INSERT INTO dividend_events "
+        "(corporate_action_id, strategy_id, symbol, ex_date, payable_date, qty, rate, amount, processed_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            corporate_action_id,
+            strategy_id,
+            symbol,
+            ex_date,
+            payable_date,
+            int(qty),
+            float(rate),
+            amount,
+            now,
+        ),
+    )
+    conn.commit()
+    return {
+        "corporate_action_id": corporate_action_id,
+        "strategy_id": strategy_id,
+        "symbol": symbol,
+        "ex_date": ex_date,
+        "payable_date": payable_date,
+        "qty": int(qty),
+        "rate": float(rate),
+        "amount": amount,
+        "status": "applied",
     }

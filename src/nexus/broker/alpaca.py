@@ -9,6 +9,7 @@ from pathlib import Path
 
 from nexus.broker.types import (
     BrokerAccount,
+    BrokerCashDividend,
     BrokerOptionActivity,
     BrokerOptionPosition,
     BrokerOrder,
@@ -171,6 +172,7 @@ class AlpacaBroker:
             cash=Decimal(str(data["cash"])),
             buying_power=Decimal(str(data["buying_power"])),
             equity=Decimal(str(data["equity"])),
+            account_number=str(data.get("account_number") or ""),
         )
 
     def get_positions(self) -> list[BrokerPosition]:
@@ -251,6 +253,69 @@ class AlpacaBroker:
                 )
             )
         return activities
+
+    def list_cash_dividends(
+        self,
+        symbols: list[str],
+        start: str,
+        end: str,
+    ) -> list[BrokerCashDividend]:
+        """Fetch cash dividend corporate actions for *symbols* in [start, end] (YYYY-MM-DD)."""
+        clean_syms = sorted({s.strip().upper() for s in symbols if s and s.strip()})
+        if not clean_syms:
+            return []
+
+        dividends: list[BrokerCashDividend] = []
+        page_token: str | None = None
+        while True:
+            args = [
+                "data",
+                "corporate-actions",
+                "--symbols",
+                ",".join(clean_syms),
+                "--types",
+                "cash_dividend",
+                "--start",
+                start,
+                "--end",
+                end,
+                "--limit",
+                "1000",
+            ]
+            if page_token:
+                args += ["--page-token", page_token]
+            data = self._run(*args)
+            if not isinstance(data, dict):
+                break
+            ca = data.get("corporate_actions") or {}
+            items = ca.get("cash_dividends") or []
+            for item in items:
+                ca_id = str(item.get("id") or "").strip()
+                sym = str(item.get("symbol") or "").strip().upper()
+                ex_date = str(item.get("ex_date") or "").strip()
+                payable_date = str(item.get("payable_date") or ex_date).strip()
+                record_date = str(item.get("record_date") or ex_date).strip()
+                raw_rate = item.get("rate")
+                if not ca_id or not sym or not ex_date or raw_rate is None:
+                    continue
+                rate = Decimal(str(raw_rate))
+                if rate <= 0:
+                    continue
+                dividends.append(
+                    BrokerCashDividend(
+                        corporate_action_id=ca_id,
+                        symbol=sym,
+                        ex_date=ex_date,
+                        payable_date=payable_date,
+                        record_date=record_date,
+                        rate=rate,
+                        special=bool(item.get("special", False)),
+                    )
+                )
+            page_token = data.get("next_page_token")
+            if not page_token:
+                break
+        return dividends
 
     def get_last_price(self, symbol: str) -> Decimal:
         data = self._run("data", "latest-trade", "--symbol", symbol)

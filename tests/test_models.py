@@ -78,6 +78,7 @@ class TestTransactionType:
         assert TransactionType.deposit == "deposit"
         assert TransactionType.withdrawal == "withdrawal"
         assert TransactionType.adjustment == "adjustment"
+        assert TransactionType.dividend == "dividend"
 
     def test_all_members_exist(self):
         members = {m.name for m in TransactionType}
@@ -87,6 +88,7 @@ class TestTransactionType:
             "deposit",
             "withdrawal",
             "adjustment",
+            "dividend",
         }
 
     def test_enum_is_str_subclass(self):

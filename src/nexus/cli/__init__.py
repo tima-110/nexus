@@ -84,6 +84,7 @@ def reconcile(
         "ghosts_resolved": result.ghosts_resolved,
         "cancel_failed_count": result.cancel_failed_count,
         "option_events": result.option_events,
+        "dividend_events": result.dividend_events,
         "errors": result.errors,
         "dry_run": dry_run,
     }):
@@ -120,6 +121,16 @@ def reconcile(
             if ev.get("equity_side"):
                 extra = f" -> {ev['equity_side']} {ev['shares']} {ev['underlying']} @ {ev['strike']:.2f}"
             typer.echo(f"  {ev['activity_type']} {ev['symbol']} x{ev['qty']}{extra}")
+
+    if result.dividend_events:
+        label = "Paper dividends to apply" if dry_run else "Paper dividends applied"
+        typer.echo(f"\n{label} ({len(result.dividend_events)}):")
+        for dev in result.dividend_events:
+            typer.echo(
+                f"  {dev.get('strategy', dev['strategy_id'])} {dev['symbol']} "
+                f"x{dev['qty']} @ ${dev['rate']:.4f} = ${dev['amount']:.2f} "
+                f"(ex={dev['ex_date']}, pay={dev['payable_date']})"
+            )
 
     if result.bypass_orders:
         typer.echo(f"\nBypass orders detected ({len(result.bypass_orders)}):")

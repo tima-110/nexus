@@ -149,6 +149,29 @@ def init_db(conn: sqlite3.Connection) -> None:
             actor                TEXT,
             archived_at          TEXT    NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS position_snapshots (
+            id             INTEGER PRIMARY KEY,
+            snapshot_date  TEXT    NOT NULL,
+            strategy_id    INTEGER NOT NULL REFERENCES strategies(id),
+            symbol         TEXT    NOT NULL,
+            qty            INTEGER NOT NULL,
+            created_at     TEXT    NOT NULL,
+            UNIQUE (snapshot_date, strategy_id, symbol)
+        );
+
+        CREATE TABLE IF NOT EXISTS dividend_events (
+            corporate_action_id TEXT    NOT NULL,
+            strategy_id         INTEGER NOT NULL REFERENCES strategies(id),
+            symbol              TEXT    NOT NULL,
+            ex_date             TEXT    NOT NULL,
+            payable_date        TEXT    NOT NULL,
+            qty                 INTEGER NOT NULL,
+            rate                REAL    NOT NULL,
+            amount              REAL    NOT NULL,
+            processed_at        TEXT    NOT NULL,
+            PRIMARY KEY (corporate_action_id, strategy_id)
+        );
         """
     )
     conn.commit()

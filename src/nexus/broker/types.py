@@ -39,6 +39,24 @@ class BrokerAccount:
     cash: Decimal
     buying_power: Decimal
     equity: Decimal
+    account_number: str = ""
+
+    @property
+    def is_paper(self) -> bool:
+        return self.account_number.upper().startswith("PA")
+
+
+@dataclass
+class BrokerCashDividend:
+    """Cash dividend corporate action reported by Alpaca market data."""
+
+    corporate_action_id: str
+    symbol: str
+    ex_date: str
+    payable_date: str
+    record_date: str
+    rate: Decimal
+    special: bool = False
 
 
 @dataclass

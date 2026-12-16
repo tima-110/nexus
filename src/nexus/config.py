@@ -35,6 +35,8 @@ git_branch = ""
 class ReconcilerConfig(BaseModel):
     interval_minutes: int = 5
     market_hours_only: bool = False
+    simulate_paper_dividends: bool = True
+    dividend_lookback_days: int = 30
 
 
 class OrderConfig(BaseModel):

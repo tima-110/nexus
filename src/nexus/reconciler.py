@@ -12,12 +12,15 @@ from nexus.broker import AlpacaBroker
 from nexus.config import NexusConfig, get_audit_path
 from nexus.ledger import (
     archive_position,
+    estimate_qty_entering_date,
     process_cancel,
     process_cancel_failed,
     process_cancel_option,
     process_cancel_pending,
     process_fill,
     process_option_lifecycle_event,
+    process_paper_dividend,
+    record_position_snapshots,
 )
 from nexus.models import OrderStatus
 from nexus.occ import is_occ_symbol
@@ -42,6 +45,7 @@ class ReconcileResult:
     ghosts_resolved: int = 0
     cancel_failed_count: int = 0
     option_events: list[dict] = field(default_factory=list)
+    dividend_events: list[dict] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -483,6 +487,154 @@ def _parse_ts(value: str) -> datetime:
     return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
 
 
+def _sync_paper_dividends(
+    conn: sqlite3.Connection,
+    result: ReconcileResult,
+    dry_run: bool,
+    audit_path,
+    strategy_name: str | None = None,
+    simulate_paper_dividends: bool = True,
+    lookback_days: int = 30,
+) -> None:
+    """Step 3e: Record EOD equity snapshots and simulate cash dividends on paper accounts."""
+    now_et = datetime.now(ET)
+    today_et = now_et.date().isoformat()
+
+    if not dry_run and now_et.weekday() <= 4 and now_et.hour >= 16:
+        record_position_snapshots(conn, today_et, strategy_name=strategy_name)
+
+    if not simulate_paper_dividends:
+        return
+
+    query = (
+        "SELECT s.id AS strategy_id, s.name AS strategy_name, ba.profile_name "
+        "FROM strategies s "
+        "JOIN broker_accounts ba ON s.broker_account_id = ba.id "
+        "WHERE s.is_active = 1"
+    )
+    params: tuple = ()
+    if strategy_name is not None:
+        query += " AND s.name = ?"
+        params = (strategy_name,)
+    rows = conn.execute(query, params).fetchall()
+    if not rows:
+        return
+
+    start_et = (now_et.date() - timedelta(days=max(1, lookback_days))).isoformat()
+    by_profile: dict[str, list[sqlite3.Row]] = {}
+    for row in rows:
+        by_profile.setdefault(row["profile_name"], []).append(row)
+
+    for profile_name, strat_rows in by_profile.items():
+        broker = AlpacaBroker(profile_name)
+        try:
+            acct = broker.get_account()
+        except RuntimeError as e:
+            result.errors.append(f"paper_dividend_sync({profile_name}): {e}")
+            continue
+
+        if not acct.is_paper:
+            continue
+
+        strat_map = {r["strategy_id"]: r["strategy_name"] for r in strat_rows}
+        sids = list(strat_map.keys())
+        placeholders = ",".join("?" * len(sids))
+        sym_rows = conn.execute(
+            f"""
+            SELECT DISTINCT strategy_id, symbol FROM (
+                SELECT strategy_id, symbol FROM positions
+                WHERE strategy_id IN ({placeholders}) AND qty != 0
+                UNION
+                SELECT strategy_id, symbol FROM position_snapshots
+                WHERE strategy_id IN ({placeholders}) AND snapshot_date >= ?
+                UNION
+                SELECT strategy_id, symbol FROM orders
+                WHERE strategy_id IN ({placeholders})
+                  AND status = 'filled'
+                  AND COALESCE(asset_class, 'equity') = 'equity'
+                UNION
+                SELECT strategy_id, symbol FROM position_archive
+                WHERE strategy_id IN ({placeholders})
+                  AND asset_class = 'equity'
+            )
+            """,
+            (*sids, *sids, start_et, *sids, *sids),
+        ).fetchall()
+
+        if not sym_rows:
+            continue
+
+        symbols_by_strat: dict[int, set[str]] = {}
+        all_symbols: set[str] = set()
+        for sr in sym_rows:
+            sym = str(sr["symbol"]).strip().upper()
+            if not sym:
+                continue
+            symbols_by_strat.setdefault(sr["strategy_id"], set()).add(sym)
+            all_symbols.add(sym)
+
+        if not all_symbols:
+            continue
+
+        try:
+            dividends = broker.list_cash_dividends(sorted(all_symbols), start_et, today_et)
+        except RuntimeError as e:
+            result.errors.append(f"paper_dividend_sync({profile_name}): {e}")
+            continue
+
+        for div in dividends:
+            if div.payable_date > today_et:
+                continue
+            for sid, syms in symbols_by_strat.items():
+                if div.symbol not in syms:
+                    continue
+                if conn.execute(
+                    "SELECT 1 FROM dividend_events WHERE corporate_action_id = ? AND strategy_id = ?",
+                    (div.corporate_action_id, sid),
+                ).fetchone():
+                    continue
+
+                qty = estimate_qty_entering_date(conn, sid, div.symbol, div.ex_date)
+                if qty == 0:
+                    continue
+
+                rate_f = float(div.rate)
+                amount = round(qty * rate_f, 2)
+                if abs(amount) < 0.01:
+                    continue
+
+                sname = strat_map[sid]
+                if dry_run:
+                    result.dividend_events.append({
+                        "corporate_action_id": div.corporate_action_id,
+                        "strategy": sname,
+                        "strategy_id": sid,
+                        "symbol": div.symbol,
+                        "ex_date": div.ex_date,
+                        "payable_date": div.payable_date,
+                        "qty": qty,
+                        "rate": rate_f,
+                        "amount": amount,
+                        "status": "would_apply",
+                    })
+                    continue
+
+                summary = process_paper_dividend(
+                    conn,
+                    corporate_action_id=div.corporate_action_id,
+                    strategy_id=sid,
+                    symbol=div.symbol,
+                    ex_date=div.ex_date,
+                    payable_date=div.payable_date,
+                    qty=qty,
+                    rate=rate_f,
+                )
+                if summary.get("status") == "applied":
+                    summary["strategy"] = sname
+                    result.dividend_events.append(summary)
+                    log_event(audit_path, {"event": "paper_dividend_applied", **summary})
+
+
 def _cleanup_orphan_reservations(
     conn: sqlite3.Connection, result: ReconcileResult, dry_run: bool
 ) -> None:
@@ -732,6 +884,17 @@ def run_reconcile(
 
     # Step 3d: Option expiry / assignment / exercise from the activity feed
     _sync_option_lifecycle_events(conn, result, dry_run, audit_path, strategy_name=strategy_name)
+
+    # Step 3e: Paper-mode cash dividend simulation + EOD position snapshots
+    _sync_paper_dividends(
+        conn,
+        result,
+        dry_run,
+        audit_path,
+        strategy_name=strategy_name,
+        simulate_paper_dividends=config.reconciler.simulate_paper_dividends,
+        lookback_days=config.reconciler.dividend_lookback_days,
+    )
 
     # Step 4: Orphan cleanup (skip outside market hours if configured)
     if not outside_market:

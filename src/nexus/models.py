@@ -34,6 +34,7 @@ class TransactionType(str, Enum):
     deposit = "deposit"
     withdrawal = "withdrawal"
     adjustment = "adjustment"
+    dividend = "dividend"
 
 
 class OptionRight(str, Enum):
