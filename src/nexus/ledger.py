@@ -274,12 +274,13 @@ def process_fill(
     filled_qty: int,
     filled_avg_price: float,
     filled_at: str,
+    final_status: OrderStatus | str = OrderStatus.filled,
 ) -> None:
-    """Atomic processing of an order fill.
+    """Atomic processing of an order fill (full fill, or partial fill before cancel/expire).
 
     Steps:
     1. Fetch the order row
-    2. Update order: status='filled', filled_qty, filled_avg_price, filled_at, updated_at
+    2. Update order: status=final_status, filled_qty, filled_avg_price, filled_at, updated_at
     3. Release reservation (cash reservation for opening orders; share reservation for closing orders)
     4. Record transaction (buy: negative amount; sell: positive)
     5. Update position (long or short)
@@ -295,13 +296,14 @@ def process_fill(
     strategy_id = order["strategy_id"]
     symbol = order["symbol"]
     side = order["side"]
+    order_qty = order["qty"]
     actor = order["actor"] or "system"
 
     # Step 2: update order status
     conn.execute(
         "UPDATE orders SET status = ?, filled_qty = ?, filled_avg_price = ?, "
         "filled_at = ?, updated_at = ? WHERE id = ?",
-        (OrderStatus.filled, filled_qty, filled_avg_price, filled_at, _now(), order_id),
+        (final_status, filled_qty, filled_avg_price, filled_at, _now(), order_id),
     )
 
     # Step 3: release reservation (cash reservation if present, otherwise share reservation)
@@ -312,7 +314,7 @@ def process_fill(
     if has_cash_res:
         release_reservation(conn, order_id)
     else:
-        release_shares(conn, strategy_id, symbol, filled_qty)
+        release_shares(conn, strategy_id, symbol, order_qty)
 
     # Step 4: record transaction
     fill_value = filled_qty * filled_avg_price
@@ -424,6 +426,7 @@ def process_option_fill(
     filled_avg_price: float,
     filled_at: str,
     filled_side: str | None = None,
+    final_status: OrderStatus | str = OrderStatus.filled,
 ) -> None:
     """Atomic processing of an option order fill.
 
@@ -468,7 +471,7 @@ def process_option_fill(
     conn.execute(
         "UPDATE orders SET status = ?, filled_qty = ?, filled_avg_price = ?, "
         "filled_at = ?, updated_at = ? WHERE id = ?",
-        (OrderStatus.filled, filled_qty, filled_avg_price, filled_at, now, order_id),
+        (final_status, filled_qty, filled_avg_price, filled_at, now, order_id),
     )
 
     if side == OrderSide.sell:
@@ -506,6 +509,11 @@ def process_option_fill(
                 (strategy_id, symbol, underlying, right, filled_qty,
                  filled_avg_price, strike, expiry, order_id, now, now),
             )
+            if filled_qty < (order["qty"] or 0):
+                conn.execute(
+                    "UPDATE reservations SET amount = ? WHERE order_id = ?",
+                    (float(strike * _CONTRACT_MULTIPLIER * filled_qty), order_id),
+                )
             amount = premium_value
             txn_type = f"open_short_{right}"
 

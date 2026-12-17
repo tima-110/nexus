@@ -12,6 +12,23 @@ from nexus.models import OrderStatus
 from nexus.occ import is_occ_symbol
 
 
+def _terminal_status_from_broker(broker_status: str) -> OrderStatus:
+    """Map broker cancelled/expired status to Nexus OrderStatus."""
+    if broker_status == OrderStatus.expired:
+        return OrderStatus.expired
+    return OrderStatus.cancelled
+
+
+def _has_fill_transaction(conn: sqlite3.Connection, order_id: int) -> bool:
+    """Return True if a fill transaction has already been recorded for order_id."""
+    return (
+        conn.execute(
+            "SELECT 1 FROM transactions WHERE order_id = ?", (order_id,)
+        ).fetchone()
+        is not None
+    )
+
+
 def _sync_order_legs(
     conn: sqlite3.Connection,
     parent_order_id: int,
@@ -77,7 +94,20 @@ def _sync_order_legs(
             filled_qty = int(leg.get("filled_qty") or leg_qty)
             process_fill(conn, child_order_id, filled_qty, filled_avg_price, filled_at)
         elif leg_status in (OrderStatus.cancelled, OrderStatus.expired, "replaced", "canceled") and child_status not in (OrderStatus.cancelled, OrderStatus.expired):
-            process_cancel(conn, child_order_id)
+            leg_filled_qty = int(leg.get("filled_qty") or 0)
+            if leg_filled_qty > 0 and not _has_fill_transaction(conn, child_order_id):
+                filled_at = leg.get("filled_at") or now_iso
+                filled_avg_price = float(leg["filled_avg_price"]) if leg.get("filled_avg_price") is not None else 0.0
+                process_fill(
+                    conn,
+                    child_order_id,
+                    leg_filled_qty,
+                    filled_avg_price,
+                    filled_at,
+                    final_status=_terminal_status_from_broker(leg_status),
+                )
+            else:
+                process_cancel(conn, child_order_id)
 
 
 def sync_outstanding_orders(
@@ -188,7 +218,35 @@ def sync_outstanding_orders(
                 process_fill(conn, order_id, broker_order.filled_qty, filled_avg_price, filled_at)
 
         elif broker_status in (OrderStatus.cancelled, OrderStatus.expired, "replaced", "canceled"):
-            if is_option:
+            filled_qty = int(broker_order.filled_qty or 0)
+            if filled_qty > 0 and not _has_fill_transaction(conn, order_id):
+                filled_at = broker_order.filled_at or ""
+                filled_avg_price = (
+                    float(broker_order.filled_avg_price)
+                    if broker_order.filled_avg_price is not None
+                    else 0.0
+                )
+                terminal_status = _terminal_status_from_broker(broker_status)
+                if is_option:
+                    process_option_fill(
+                        conn,
+                        order_id,
+                        filled_qty,
+                        filled_avg_price,
+                        filled_at,
+                        filled_side=broker_order.side,
+                        final_status=terminal_status,
+                    )
+                else:
+                    process_fill(
+                        conn,
+                        order_id,
+                        filled_qty,
+                        filled_avg_price,
+                        filled_at,
+                        final_status=terminal_status,
+                    )
+            elif is_option:
                 process_cancel_option(conn, order_id)
             else:
                 process_cancel(conn, order_id)

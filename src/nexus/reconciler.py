@@ -217,12 +217,59 @@ def _sync_unrecorded_broker_fills(
                     ).fetchone()
 
                 if existing is not None:
-                    # If exists in DB but broker shows filled and DB has not recorded fill/transaction
-                    if bo.status == OrderStatus.filled and bo.filled_qty and (existing["status"] != OrderStatus.filled or not existing["filled_qty"]):
-                        if not dry_run:
+                    # If exists in DB with an unrecorded full or partial fill, book the fill
+                    has_txn = (
+                        conn.execute(
+                            "SELECT 1 FROM transactions WHERE order_id = ?",
+                            (existing["id"],),
+                        ).fetchone()
+                        is not None
+                    )
+                    is_terminal_with_fill = (
+                        bo.status == OrderStatus.filled
+                        or bo.status in CANCELLED_TERMINAL_STATES
+                    ) and bool(bo.filled_qty)
+                    if (
+                        is_terminal_with_fill
+                        and not has_txn
+                        and (
+                            existing["status"] != OrderStatus.filled
+                            or not existing["filled_qty"]
+                        )
+                    ):
+                        if dry_run:
+                            result.orders_synced += 1
+                        else:
                             filled_at = bo.filled_at or datetime.now(timezone.utc).isoformat()
                             filled_avg = float(bo.filled_avg_price or 0.0)
-                            process_fill(conn, existing["id"], bo.filled_qty, filled_avg, filled_at)
+                            final_status = (
+                                OrderStatus.filled
+                                if bo.status == OrderStatus.filled
+                                else (
+                                    OrderStatus.expired
+                                    if bo.status == OrderStatus.expired
+                                    else OrderStatus.cancelled
+                                )
+                            )
+                            if is_occ_symbol(bo.symbol):
+                                process_option_fill(
+                                    conn,
+                                    existing["id"],
+                                    bo.filled_qty,
+                                    filled_avg,
+                                    filled_at,
+                                    filled_side=bo.side,
+                                    final_status=final_status,
+                                )
+                            else:
+                                process_fill(
+                                    conn,
+                                    existing["id"],
+                                    bo.filled_qty,
+                                    filled_avg,
+                                    filled_at,
+                                    final_status=final_status,
+                                )
                             result.orders_synced += 1
                     continue
 
@@ -273,9 +320,18 @@ def _sync_unrecorded_broker_fills(
                 now_iso = datetime.now(timezone.utc).isoformat()
                 submitted_at = bo.submitted_at or now_iso
 
-                if bo.status == OrderStatus.filled and bo.filled_qty:
+                if (bo.status == OrderStatus.filled or bo.status in CANCELLED_TERMINAL_STATES) and bo.filled_qty:
                     filled_at = bo.filled_at or now_iso
                     filled_avg = float(bo.filled_avg_price or 0.0)
+                    final_status = (
+                        OrderStatus.filled
+                        if bo.status == OrderStatus.filled
+                        else (
+                            OrderStatus.expired
+                            if bo.status == OrderStatus.expired
+                            else OrderStatus.cancelled
+                        )
+                    )
                     cur = conn.execute(
                         "INSERT INTO orders ("
                         "  strategy_id, symbol, side, qty, order_type, status, client_order_id,"
@@ -286,7 +342,14 @@ def _sync_unrecorded_broker_fills(
                     )
                     new_order_id = cur.lastrowid
                     conn.commit()
-                    process_fill(conn, new_order_id, bo.filled_qty, filled_avg, filled_at)
+                    process_fill(
+                        conn,
+                        new_order_id,
+                        bo.filled_qty,
+                        filled_avg,
+                        filled_at,
+                        final_status=final_status,
+                    )
                     result.orders_synced += 1
 
                 elif bo.status in CANCELLED_TERMINAL_STATES and parent_order_id is not None:
@@ -748,8 +811,41 @@ def _sync_cancellation_state(
                         state = broker.get_order(broker_order_id)
                         if state.status in CANCELLED_TERMINAL_STATES:
                             if not dry_run:
-                                # Use option-aware cancel for option orders
-                                if is_occ_symbol(row["symbol"]):
+                                has_txn = (
+                                    conn.execute(
+                                        "SELECT 1 FROM transactions WHERE order_id = ?",
+                                        (order_id,),
+                                    ).fetchone()
+                                    is not None
+                                )
+                                if state.filled_qty and state.filled_qty > 0 and not has_txn:
+                                    filled_at = state.filled_at or datetime.now(timezone.utc).isoformat()
+                                    filled_avg = float(state.filled_avg_price or 0.0)
+                                    final_status = (
+                                        OrderStatus.expired
+                                        if state.status == OrderStatus.expired
+                                        else OrderStatus.cancelled
+                                    )
+                                    if is_occ_symbol(row["symbol"]):
+                                        process_option_fill(
+                                            conn,
+                                            order_id,
+                                            state.filled_qty,
+                                            filled_avg,
+                                            filled_at,
+                                            filled_side=state.side,
+                                            final_status=final_status,
+                                        )
+                                    else:
+                                        process_fill(
+                                            conn,
+                                            order_id,
+                                            state.filled_qty,
+                                            filled_avg,
+                                            filled_at,
+                                            final_status=final_status,
+                                        )
+                                elif is_occ_symbol(row["symbol"]):
                                     process_cancel_option(conn, order_id)
                                 else:
                                     process_cancel(conn, order_id)

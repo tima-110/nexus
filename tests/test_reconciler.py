@@ -747,3 +747,70 @@ class TestPositionArchivalAndDiscrepancies:
         assert sid is None
         assert sname is None
         assert "ambiguous" in reason
+
+    def test_sync_unrecorded_partial_fill_on_cancelled_expired_order(
+        self, conn, sample_broker
+    ):
+        """Reconciler ingests partial fills from orders prematurely marked cancelled without txn."""
+        from decimal import Decimal
+        from unittest.mock import MagicMock, patch
+        from nexus.broker.types import BrokerOrder
+        from nexus.reconciler import ReconcileResult, _sync_unrecorded_broker_fills
+
+        now = _now()
+        sid = conn.execute(
+            "INSERT INTO strategies (name, broker_account_id, cash_balance, is_active, created_at) "
+            "VALUES ('daily_dip_buy', ?, 10000.0, 1, ?)",
+            (sample_broker, now),
+        ).lastrowid
+        oid = conn.execute(
+            "INSERT INTO orders (strategy_id, symbol, side, qty, order_type, status, "
+            "client_order_id, broker_order_id, filled_qty, filled_avg_price, actor, created_at) "
+            "VALUES (?, 'AAPL', 'buy', 6, 'market', 'cancelled', '2026-12-17_AAPL_buy_daily_dip_buy', "
+            "'broker-aapl-1', 1, 325.93, 'cli:manual', ?)",
+            (sid, now),
+        ).lastrowid
+        conn.commit()
+
+        bo = BrokerOrder(
+            broker_order_id="broker-aapl-1",
+            client_order_id="2026-12-17_AAPL_buy_daily_dip_buy",
+            status="expired",
+            symbol="AAPL",
+            side="buy",
+            qty=6,
+            filled_qty=1,
+            filled_avg_price=Decimal("325.93"),
+            submitted_at=now,
+            filled_at=now,
+        )
+        mock_broker = MagicMock()
+        mock_broker.list_orders.return_value = [bo]
+
+        with patch("nexus.reconciler.AlpacaBroker", return_value=mock_broker):
+            dry_res = ReconcileResult()
+            _sync_unrecorded_broker_fills(conn, dry_res, dry_run=True, strategy_name="daily_dip_buy")
+            assert dry_res.orders_synced == 1
+            assert conn.execute("SELECT COUNT(*) FROM positions WHERE strategy_id = ?", (sid,)).fetchone()[0] == 0
+
+            real_res = ReconcileResult()
+            _sync_unrecorded_broker_fills(conn, real_res, dry_run=False, strategy_name="daily_dip_buy")
+            assert real_res.orders_synced == 1
+
+        order = conn.execute("SELECT status, filled_qty FROM orders WHERE id = ?", (oid,)).fetchone()
+        assert order["status"] == "expired"
+        assert order["filled_qty"] == 1
+
+        pos = conn.execute(
+            "SELECT qty, avg_entry_price FROM positions WHERE strategy_id = ? AND symbol = 'AAPL'",
+            (sid,),
+        ).fetchone()
+        assert pos["qty"] == 1
+        assert pos["avg_entry_price"] == pytest.approx(325.93)
+
+        strat = conn.execute("SELECT cash_balance FROM strategies WHERE id = ?", (sid,)).fetchone()
+        assert strat["cash_balance"] == pytest.approx(10000.0 - 325.93)
+
+        txn = conn.execute("SELECT type, amount FROM transactions WHERE order_id = ?", (oid,)).fetchone()
+        assert txn["type"] == "fill_buy"
+        assert txn["amount"] == pytest.approx(-325.93)

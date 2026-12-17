@@ -260,3 +260,88 @@ class TestSyncOutstandingOrders:
             "SELECT status FROM orders WHERE id = ?", (order_id,)
         ).fetchone()
         assert order["status"] == OrderStatus.cancelled
+
+    def test_expired_order_with_partial_fill_records_fill_and_position(
+        self, conn, sample_strategy
+    ):
+        order_id = _insert_order(
+            conn, sample_strategy, "AAPL", "buy", "partially_filled", 6, "coid-exp-pf"
+        )
+        create_reservation(conn, sample_strategy, order_id, 1988.50)
+        conn.commit()
+
+        broker = _mock_broker(
+            _make_broker_order(
+                client_order_id="coid-exp-pf",
+                status="expired",
+                qty=6,
+                filled_qty=1,
+                filled_avg_price="325.93",
+            )
+        )
+        sync_outstanding_orders(conn, sample_strategy, broker)
+
+        order = conn.execute(
+            "SELECT status, filled_qty, filled_avg_price FROM orders WHERE id = ?",
+            (order_id,),
+        ).fetchone()
+        assert order["status"] == OrderStatus.expired
+        assert order["filled_qty"] == 1
+        assert order["filled_avg_price"] == pytest.approx(325.93)
+
+        # Reservation released
+        res = conn.execute(
+            "SELECT * FROM reservations WHERE order_id = ?", (order_id,)
+        ).fetchone()
+        assert res is None
+
+        # Transaction recorded and cash deducted by partial fill value
+        txn = conn.execute(
+            "SELECT type, amount FROM transactions WHERE order_id = ?", (order_id,)
+        ).fetchone()
+        assert txn is not None
+        assert txn["type"] == "fill_buy"
+        assert txn["amount"] == pytest.approx(-325.93)
+
+        # Position opened for 1 share
+        pos = conn.execute(
+            "SELECT qty, avg_entry_price FROM positions WHERE strategy_id = ? AND symbol = ?",
+            (sample_strategy, "AAPL"),
+        ).fetchone()
+        assert pos is not None
+        assert pos["qty"] == 1
+        assert pos["avg_entry_price"] == pytest.approx(325.93)
+
+    def test_cancelled_sell_with_partial_fill_releases_full_share_reservation(
+        self, conn, sample_strategy
+    ):
+        _insert_position(conn, sample_strategy, "AAPL", qty=10, reserved_qty=10)
+        order_id = _insert_order(
+            conn, sample_strategy, "AAPL", "sell", "submitted", 10, "coid-sell-pf"
+        )
+        conn.commit()
+
+        broker = _mock_broker(
+            _make_broker_order(
+                client_order_id="coid-sell-pf",
+                status="cancelled",
+                side="sell",
+                qty=10,
+                filled_qty=4,
+                filled_avg_price="155.00",
+            )
+        )
+        sync_outstanding_orders(conn, sample_strategy, broker)
+
+        order = conn.execute(
+            "SELECT status, filled_qty FROM orders WHERE id = ?", (order_id,)
+        ).fetchone()
+        assert order["status"] == OrderStatus.cancelled
+        assert order["filled_qty"] == 4
+
+        pos = conn.execute(
+            "SELECT qty, reserved_qty FROM positions WHERE strategy_id = ? AND symbol = ?",
+            (sample_strategy, "AAPL"),
+        ).fetchone()
+        assert pos["qty"] == 6
+        assert pos["reserved_qty"] == 0

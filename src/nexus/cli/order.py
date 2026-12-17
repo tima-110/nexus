@@ -22,6 +22,8 @@ from nexus.ledger import (
     create_reservation,
     process_cancel,
     process_cancel_pending,
+    process_fill,
+    process_option_fill,
     release_reservation,
     release_shares,
     reserve_shares,
@@ -721,7 +723,63 @@ def order_cancel(
         verify_error = str(exc)
 
     if broker_confirmed:
-        process_cancel(conn, order_id)
+        from decimal import Decimal
+
+        raw_filled_qty = getattr(broker_state, "filled_qty", 0)
+        filled_qty = (
+            int(raw_filled_qty)
+            if isinstance(raw_filled_qty, (int, float, Decimal))
+            and not isinstance(raw_filled_qty, bool)
+            else 0
+        )
+        has_txn = (
+            conn.execute(
+                "SELECT 1 FROM transactions WHERE order_id = ?", (order_id,)
+            ).fetchone()
+            is not None
+        )
+        if filled_qty > 0 and not has_txn:
+            raw_filled_at = getattr(broker_state, "filled_at", None)
+            filled_at = (
+                raw_filled_at
+                if isinstance(raw_filled_at, str) and raw_filled_at
+                else _now()
+            )
+            raw_avg = getattr(broker_state, "filled_avg_price", None)
+            filled_avg = (
+                float(raw_avg)
+                if isinstance(raw_avg, (int, float, Decimal))
+                and not isinstance(raw_avg, bool)
+                else 0.0
+            )
+            raw_side = getattr(broker_state, "side", None)
+            filled_side = raw_side if isinstance(raw_side, str) else None
+            final_status = (
+                OrderStatus.expired
+                if broker_status == OrderStatus.expired
+                else OrderStatus.cancelled
+            )
+            if is_occ_symbol(order["symbol"]):
+                process_option_fill(
+                    conn,
+                    order_id,
+                    filled_qty,
+                    filled_avg,
+                    filled_at,
+                    filled_side=filled_side,
+                    final_status=final_status,
+                )
+            else:
+                process_fill(
+                    conn,
+                    order_id,
+                    filled_qty,
+                    filled_avg,
+                    filled_at,
+                    final_status=final_status,
+                )
+        else:
+            process_cancel(conn, order_id)
         log_event(audit_path, {
             "event": "order_cancelled",
             "order_id": order_id,
